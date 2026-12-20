@@ -1,4 +1,4 @@
-import type { ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   computeRoomTaskOverview,
   isQaBot,
@@ -21,6 +21,7 @@ import {
   type WorkTaskDispatcher,
 } from "../work-tasks-runtime.ts";
 import type { TelegramBridgeService } from "../work-tasks-telegram.ts";
+import { json as ingressJson, readRawBody, type IngressDoor } from "../webhook-ingress.ts";
 import { WorkTaskError, type WorkTaskActor, type WorkTaskStore } from "../work-tasks.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
 
@@ -35,6 +36,45 @@ export interface WorkTaskRouteDeps {
   bot: (id: string) => BotRecord | undefined;
   visible: (auth: RequestAuth) => { everything: boolean; group: (id: string) => boolean; bot: (id: string) => boolean };
   actorName: (auth: RequestAuth) => string;
+  /** Public base URL of the webhook receiver (`/hooks/...`), where Jira delivers its webhooks. */
+  webhookBase?: () => string;
+}
+
+const JIRA_WEBHOOK_PATH = /^\/hooks\/jira\/([^/]+)$/;
+
+/** Jira Cloud webhooks arrive on the webhook receiver; the secret in the address is their only credential. */
+export function createJiraWebhookDoor(deps: { tasks: WorkTaskStore; jira: JiraSyncService }): IngressDoor {
+  return async (req: IncomingMessage, res: ServerResponse, url: URL) => {
+    const match = url.pathname.match(JIRA_WEBHOOK_PATH);
+    if (!match) return false;
+    if (req.method !== "POST") {
+      ingressJson(res, 405, { error: "Webhooks accept POST requests" });
+      return true;
+    }
+    let secret = "";
+    try {
+      secret = decodeURIComponent(match[1]!);
+    } catch {}
+    if (!deps.tasks.jiraWebhookSecretMatches(secret)) {
+      ingressJson(res, 401, { error: "Invalid webhook URL or secret" });
+      return true;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(await readRawBody(req));
+    } catch (error) {
+      const status = (error as { status?: number }).status === 413 ? 413 : 400;
+      ingressJson(res, status, { error: status === 413 ? "Payload too large" : "Expected a JSON body" });
+      return true;
+    }
+    const result = deps.jira.handleWebhook(payload);
+    ingressJson(res, 200, {
+      handled: result.handled,
+      ...(result.ignoredReason ? { ignoredReason: result.ignoredReason } : {}),
+      ...(result.task ? { taskKey: result.task.key } : {}),
+    });
+    return true;
+  };
 }
 
 function isRoomCoordinatorBot(
@@ -66,9 +106,13 @@ function maybeTriggerJiraAutoSync(
   task: AgentTask | undefined,
   comment?: { message: string; actor: { name?: string; role?: string; type?: string } },
 ): void {
-  if (!task?.jiraSync?.issueKey) return;
+  if (!task) return;
   const cfg = tasks.getRoomJiraConfig(task.roomId);
   if (!cfg.enabled || !cfg.autoSync) return;
+  if (!task.jiraSync?.issueKey) {
+    jira.maybeAutoCreateIssue(task.id);
+    return;
+  }
   void jira.syncTaskToJira(task.id, comment?.message, comment?.actor).catch((err) => {
     console.warn(`[work-tasks] Jira auto-sync failed for ${task.key}:`, err instanceof Error ? err.message : err);
   });
@@ -92,6 +136,15 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
         const body = await readBody(req);
         const result = jira.handleWebhook(body);
         return json(res, 200, result);
+      }
+
+      if (path === "/api/work-tasks/jira/webhook-url" && (method === "GET" || method === "POST")) {
+        const secret = method === "POST" ? tasks.rotateJiraWebhookSecret() : tasks.jiraWebhookSecret();
+        const base = (deps.webhookBase?.() ?? "").replace(/\/+$/, "");
+        return json(res, 200, {
+          url: `${base}/hooks/jira/${encodeURIComponent(secret)}`,
+          publicReachable: base.startsWith("https://"),
+        });
       }
 
       // Telegram Bridge Config & Connection Test
@@ -274,15 +327,7 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
           },
           userActor,
         );
-        if (created.task.type === "subtask" && created.task.parentTaskId) {
-          const parent = tasks.get(created.task.parentTaskId);
-          const cfg = tasks.getRoomJiraConfig(roomId);
-          if (parent?.jiraSync?.issueKey && cfg.enabled && cfg.autoSync) {
-            void jira.createIssueForTask(created.task.id).catch((err) => {
-              console.warn(`[work-tasks] Jira subtask auto-create failed for ${created.task.key}:`, err instanceof Error ? err.message : err);
-            });
-          }
-        }
+        jira.maybeAutoCreateIssue(created.task.id);
         return json(res, 201, created);
       }
 
@@ -565,6 +610,7 @@ export async function handleInternalWorkTaskRoute(ctx: InternalWorkTaskContext):
         },
         actor,
       );
+      jira.maybeAutoCreateIssue(created.task.id);
       return json(res, 201, created);
     }
 

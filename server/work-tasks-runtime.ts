@@ -44,11 +44,70 @@ function botActor(bot: BotRecord | null | undefined, fallbackId: string, roomDef
 }
 
 function triggerAutoJira(workTasks: WorkTaskStore, jira: JiraSyncService | undefined, task: AgentTask | undefined): void {
-  if (!jira || !task?.jiraSync?.issueKey) return;
+  if (!jira || !task) return;
   const cfg = workTasks.getRoomJiraConfig(task.roomId);
   if (!cfg.enabled || !cfg.autoSync) return;
+  if (!task.jiraSync?.issueKey) {
+    jira.maybeAutoCreateIssue(task.id);
+    return;
+  }
   void jira.syncTaskToJira(task.id).catch((err) => {
     console.warn(`[work-tasks] Jira auto-sync failed for ${task.key}:`, err instanceof Error ? err.message : err);
+  });
+}
+
+function markAwaitingSubtasks(workTasks: WorkTaskStore, task: AgentTask, workerName: string, threadId?: string): void {
+  workTasks.bindRuntime(task.id, { awaitingSubtasks: true });
+  workTasks.addActivity(
+    task.id,
+    {
+      type: "progress",
+      message: `${workerName} finished its part of ${task.key}; waiting on subtasks before review`,
+      ...(threadId ? { threadId } : {}),
+    },
+    { actorType: "system", actorName: "Runtime" },
+  );
+}
+
+interface RollUpDeps {
+  workTasks: WorkTaskStore;
+  jira?: JiraSyncService;
+  group: (id: string) => GroupRecord | undefined;
+  botLookup: (id: string) => BotRecord | undefined;
+  dispatcher?: WorkTaskDispatcher;
+}
+
+/** Moves a parent whose assignee already finished to In Review once its last subtask is finished. */
+export async function maybeRollUpParentTask(params: RollUpDeps & { childTaskId: string }): Promise<AgentTask | undefined> {
+  const { workTasks, jira, dispatcher, childTaskId } = params;
+  const child = workTasks.get(childTaskId);
+  if (!child?.parentTaskId) return undefined;
+  const parent = workTasks.get(child.parentTaskId);
+  if (!parent || parent.status !== "in-progress" || !parent.awaitingSubtasks) return undefined;
+  if (workTasks.hasUnfinishedSubtasks(parent.id)) return undefined;
+  const reviewed = workTasks.transition(
+    parent.id,
+    "in-review",
+    { actorType: "system", actorName: "Runtime" },
+    { message: `All subtasks of ${parent.key} are finished` },
+  );
+  triggerAutoJira(workTasks, jira, reviewed);
+  if (dispatcher) {
+    await maybeTriggerAutoQaReview({ ...params, taskId: reviewed.id });
+  }
+  return reviewed;
+}
+
+const ROLL_UP_CHILD_STATUSES: ReadonlySet<string> = new Set(["in-review", "done", "cancelled"]);
+
+export function installParentTaskRollUp(deps: RollUpDeps): () => void {
+  return deps.workTasks.subscribeActivity((task, activity) => {
+    if (!task.parentTaskId || !activity.toStatus || !ROLL_UP_CHILD_STATUSES.has(activity.toStatus)) return;
+    queueMicrotask(() => {
+      maybeRollUpParentTask({ ...deps, childTaskId: task.id }).catch((err) => {
+        console.warn(`[work-tasks] parent roll-up failed for ${task.key}:`, err instanceof Error ? err.message : err);
+      });
+    });
   });
 }
 
@@ -281,6 +340,14 @@ export async function dispatchWorkTaskRun(params: {
     );
   }
 
+  if (!force && (task.status === "in-progress" || task.status === "in-review")) {
+    const state = task.status === "in-progress" ? "already running" : "waiting for QA review";
+    throw new WorkTaskError(
+      409,
+      `Task ${task.key} is ${state}. Move it to Blocked or Failed first, or pass force=true to run it again.`,
+    );
+  }
+
   const room = group(task.roomId);
   const targetBotId = botIdOverride || task.assigneeBotId || (room?.defaultResponder.kind === "member" ? room.defaultResponder.botId : undefined);
   if (!targetBotId) {
@@ -361,6 +428,8 @@ export async function dispatchWorkTaskRun(params: {
           taskId: reviewed.id,
           workerSummary: outcome.text,
         });
+      } else if (latest.status === "in-progress") {
+        markAwaitingSubtasks(workTasks, latest, targetBot.name);
       }
     },
   });
@@ -463,6 +532,7 @@ export function syncTaskOnCoordinateDispatch(params: {
     },
     senderActor,
   );
+  jira?.maybeAutoCreateIssue(created.task.id);
   return created.task;
 }
 
@@ -545,15 +615,21 @@ export function syncTaskOnRuntimeReport(params: {
   if (child.status === "completed") {
     const unfinishedChildren = hasActiveChildren || workTasks.hasUnfinishedSubtasks(task.id);
     if (unfinishedChildren) {
-      workTasks.addActivity(
-        task.id,
-        {
-          type: "progress",
-          message: `${bot?.name ?? child.botId} finished turn, waiting on child subtasks before review`,
-          threadId: child.threadId,
-        },
-        actor,
-      );
+      const waiting =
+        task.status === "todo" || task.status === "rework" ? workTasks.transition(task.id, "in-progress", actor) : task;
+      if (waiting.status === "in-progress") {
+        markAwaitingSubtasks(workTasks, waiting, bot?.name ?? child.botId, child.threadId);
+      } else {
+        workTasks.addActivity(
+          task.id,
+          {
+            type: "progress",
+            message: `${bot?.name ?? child.botId} finished turn, waiting on child subtasks before review`,
+            threadId: child.threadId,
+          },
+          actor,
+        );
+      }
       return;
     }
     let reviewed: AgentTask | undefined;

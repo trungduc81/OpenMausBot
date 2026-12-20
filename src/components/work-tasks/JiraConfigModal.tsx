@@ -2,7 +2,43 @@ import { useState } from "react";
 import { X } from "lucide-react";
 import { t } from "@/lib/i18n";
 import type { RoomJiraPublicConfig } from "../../../shared/work-tasks";
-import { saveRoomJiraConfig } from "./work-tasks-api";
+import { fetchJiraWebhookUrl, saveRoomJiraConfig } from "./work-tasks-api";
+
+function JiraWebhookAddress() {
+  const [webhook, setWebhook] = useState<{ url: string; publicReachable: boolean } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = async (rotate: boolean) => {
+    setError(null);
+    try {
+      setWebhook(await fetchJiraWebhookUrl(rotate));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+  return (
+    <div className="space-y-1.5 rounded-lg border border-hairline p-2.5 text-[12px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium text-ink-secondary">{t("workTasks.jira.webhook.title")}</span>
+        <button type="button" onClick={() => void load(webhook !== null)} className="rounded-md px-2 py-0.5 text-ink-secondary hover:bg-ink/[0.06]">
+          {webhook ? t("workTasks.jira.webhook.rotate") : t("workTasks.jira.webhook.show")}
+        </button>
+      </div>
+      {webhook && (
+        <input
+          readOnly
+          value={webhook.url}
+          onFocus={(e) => e.currentTarget.select()}
+          aria-label={t("workTasks.jira.webhook.title")}
+          className="w-full rounded-lg border border-hairline bg-inset px-3 py-1.5 font-mono text-[11px] text-ink"
+        />
+      )}
+      <p className="text-[11px] text-ink-tertiary">
+        {webhook && !webhook.publicReachable ? t("workTasks.jira.webhook.localOnly") : t("workTasks.jira.webhook.hint")}
+      </p>
+      {error && <p className="text-[11px] text-danger">{error}</p>}
+    </div>
+  );
+}
 
 export function JiraConfigModal({
   roomId,
@@ -149,6 +185,8 @@ export function JiraConfigModal({
           <input type="checkbox" checked={autoSync} onChange={(e) => setAutoSync(e.target.checked)} />
           <span>{t("workTasks.jira.autoSync")}</span>
         </label>
+
+        <JiraWebhookAddress />
 
         <div className="flex justify-end gap-2 pt-2">
           <button

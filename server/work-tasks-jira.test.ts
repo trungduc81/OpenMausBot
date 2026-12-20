@@ -276,4 +276,46 @@ describe("JiraSyncService bidirectional sync, logical assignee & resilience", ()
     expect(webhookRes.task?.parentTaskId).toBe(parent.id);
     expect(webhookRes.task?.assigneeBotId).toBe("qa");
   });
+
+  it("auto-creates parent Jira issue before subtask and deduplicates concurrent calls", async () => {
+    const dir = tempDir();
+    const store = new WorkTaskStore({ file: join(dir, "work-tasks.json") });
+    store.saveRoomJiraConfig("room-1", {
+      enabled: true,
+      baseUrl: "https://example.atlassian.net",
+      email: "bot@example.com",
+      apiToken: "secret-token",
+      projectKey: "FLOW",
+      issueType: "Task",
+      autoSync: true,
+    });
+
+    const { task: parent } = store.create(
+      { roomId: "room-1", title: "Parent Feature" },
+      { actorType: "agent", actorId: "pm", actorName: "Minh PM", isCoordinator: true },
+    );
+    const { task: sub } = store.create(
+      { roomId: "room-1", parentTaskId: parent.id, type: "subtask", title: "Child UI" },
+      { actorType: "agent", actorId: "pm", actorName: "Minh PM", isCoordinator: true },
+    );
+
+    let seq = 1;
+    const posted: any[] = [];
+    const mockFetch = (async (_url: string | URL, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      posted.push(body);
+      const key = `FLOW-${seq++}`;
+      return new Response(JSON.stringify({ id: String(100 + seq), key }), { status: 201 });
+    }) as typeof fetch;
+
+    const jira = new JiraSyncService({ store, fetchImpl: mockFetch });
+    const [p1, s1] = await Promise.all([jira.createIssueForTask(parent.id), jira.createIssueForTask(sub.id)]);
+
+    expect(p1.ok).toBe(true);
+    expect(s1.ok).toBe(true);
+    expect(posted).toHaveLength(2);
+    expect(store.get(parent.id)?.jiraSync?.issueKey).toBe("FLOW-1");
+    expect(store.get(sub.id)?.jiraSync?.issueKey).toBe("FLOW-2");
+    expect(posted[1]?.fields?.parent).toEqual({ key: "FLOW-1" });
+  });
 });

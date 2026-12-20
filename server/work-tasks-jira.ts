@@ -1,7 +1,25 @@
 import { createHash } from "node:crypto";
 
-import type { AgentTask, AgentTaskStatus } from "../shared/work-tasks.ts";
+import { workflowPath, type AgentTask, type AgentTaskStatus } from "../shared/work-tasks.ts";
 import type { RoomJiraStoredConfig, WorkTaskActor, WorkTaskStore } from "./work-tasks.ts";
+
+const NEGATED_STATUS = /\b(not|won'?t|wont|cannot|can'?t|never|un(?:done|resolved))\b/;
+
+/** Reads a Jira status name nobody mapped by hand; negated names ("Not Done", "Won't Do") are left unmapped. */
+export function guessLoomaStatus(statusName: string): AgentTaskStatus | undefined {
+  const name = statusName.trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  if (!name || NEGATED_STATUS.test(name)) return undefined;
+  const has = (pattern: RegExp) => pattern.test(name);
+  if (has(/\bprogress\b|\bdoing\b/)) return "in-progress";
+  if (has(/\b(in )?review\b|\bqa\b|\btesting\b|\bverif(y|ication)\b/)) return "in-review";
+  if (has(/\bblock(ed|er)?\b|\bon hold\b/)) return "blocked";
+  if (has(/\brework\b|\breopen(ed)?\b/)) return "rework";
+  if (has(/\b(done|closed|resolved|complete|completed|finished)\b/)) return "done";
+  if (has(/\bcancel(l)?ed\b|\bduplicate\b/)) return "cancelled";
+  if (has(/\bto ?do\b|^open$|\bselected for development\b|\bready\b/)) return "todo";
+  if (has(/\bbacklog\b/)) return "backlog";
+  return undefined;
+}
 
 export interface ResolvedJiraBot {
   id: string;
@@ -138,6 +156,7 @@ export class JiraSyncService {
   private readonly now: () => number;
   private readonly resolveRoomBot?: (roomId: string, hint: string) => ResolvedJiraBot | undefined;
   private readonly inflight = new Set<string>();
+  private readonly createPromises = new Map<string, Promise<{ ok: boolean; task?: AgentTask; error?: string }>>();
 
   constructor(options: JiraSyncServiceOptions) {
     this.store = options.store;
@@ -180,14 +199,7 @@ export class JiraSyncService {
         return loomaStatus as AgentTaskStatus;
       }
     }
-    if (target.includes("progress")) return "in-progress";
-    if (target.includes("review") || target.includes("qa")) return "in-review";
-    if (target.includes("block")) return "blocked";
-    if (target.includes("rework")) return "rework";
-    if (target.includes("done") || target.includes("closed") || target.includes("resolved")) return "done";
-    if (target.includes("todo") || target === "open") return "todo";
-    if (target.includes("backlog")) return "backlog";
-    return undefined;
+    return guessLoomaStatus(target);
   }
 
   private async requestJson(
@@ -236,9 +248,34 @@ export class JiraSyncService {
     return updated ?? task;
   }
 
+  maybeAutoCreateIssue(taskId: string): void {
+    const task = this.store.get(taskId);
+    if (!task || task.jiraSync?.issueKey) return;
+    const cfg = this.store.getRoomJiraConfig(task.roomId);
+    if (!cfg.enabled || !cfg.autoSync) return;
+    void this.createIssueForTask(task.id).catch((err) => {
+      console.warn(`[work-tasks] Jira auto-create failed for ${task.key}:`, err instanceof Error ? err.message : err);
+    });
+  }
+
   async createIssueForTask(taskIdOrKey: string): Promise<{ ok: boolean; task?: AgentTask; error?: string }> {
-    const task = this.store.get(taskIdOrKey);
-    if (!task) return { ok: false, error: `Task "${taskIdOrKey}" not found.` };
+    const initial = this.store.get(taskIdOrKey);
+    if (!initial) return { ok: false, error: `Task "${taskIdOrKey}" not found.` };
+    if (initial.jiraSync?.issueKey) return { ok: true, task: initial };
+    const existing = this.createPromises.get(initial.id);
+    if (existing) return existing;
+
+    const promise = this.createIssueForTaskImpl(initial.id).finally(() => {
+      this.createPromises.delete(initial.id);
+    });
+    this.createPromises.set(initial.id, promise);
+    return promise;
+  }
+
+  private async createIssueForTaskImpl(taskId: string): Promise<{ ok: boolean; task?: AgentTask; error?: string }> {
+    const task = this.store.get(taskId);
+    if (!task) return { ok: false, error: `Task "${taskId}" not found.` };
+    if (task.jiraSync?.issueKey) return { ok: true, task };
     const creds = this.requireCreds(task.roomId);
     if ("error" in creds) {
       this.recordFailure(task, creds.error);
@@ -246,7 +283,20 @@ export class JiraSyncService {
     }
     const { config, apiToken } = creds;
     try {
-      const parentTask = task.parentTaskId ? this.store.get(task.parentTaskId) : undefined;
+      let parentTask = task.parentTaskId ? this.store.get(task.parentTaskId) : undefined;
+      if (task.type === "subtask" && parentTask && parentTask.roomId === task.roomId) {
+        const hasParentKey =
+          parentTask.jiraSync?.issueKey ||
+          parentTask.externalLinks?.find((l) => l.provider === "jira")?.key;
+        if (!hasParentKey) {
+          const parentCreated = await this.createIssueForTask(parentTask.id);
+          if (parentCreated.ok && parentCreated.task) {
+            parentTask = parentCreated.task;
+          } else {
+            parentTask = this.store.get(parentTask.id);
+          }
+        }
+      }
       const parentJiraKey =
         parentTask?.jiraSync?.issueKey ||
         parentTask?.externalLinks?.find((l) => l.provider === "jira")?.key;
@@ -617,17 +667,28 @@ export class JiraSyncService {
     }
 
     if (mappedStatus && mappedStatus !== task.status) {
-      try {
-        this.store.transition(task.id, mappedStatus, actor, {
-          message: `Synced from Jira (${issueKey}: ${jiraStatus})`,
-          activityType: "jira-synced",
-        });
-      } catch {
+      const steps = workflowPath(task.status, mappedStatus);
+      if (!steps) {
         this.store.addActivity(
           task.id,
-          { type: "jira-synced", message: `Ignored invalid Jira transition "${task.status}" -> "${mappedStatus}" from ${issueKey}` },
+          { type: "jira-synced", message: `Ignored Jira status "${jiraStatus}" from ${issueKey}: LOOMA cannot move "${task.status}" to "${mappedStatus}"` },
           actor,
         );
+      } else {
+        try {
+          for (const step of steps) {
+            this.store.transition(task.id, step, actor, {
+              message: `Synced from Jira (${issueKey}: ${jiraStatus})`,
+              activityType: "jira-synced",
+            });
+          }
+        } catch (err) {
+          this.store.addActivity(
+            task.id,
+            { type: "jira-synced", message: `Stopped syncing Jira status "${jiraStatus}" from ${issueKey}: ${err instanceof Error ? err.message : String(err)}` },
+            actor,
+          );
+        }
       }
     }
 

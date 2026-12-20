@@ -22,7 +22,7 @@
 - **Quản lý công việc AI (Tasks Workspace):**
   - Bảng **Kanban** theo phòng hỗ trợ **Task cha / Subtask**, gán Agent phụ trách và bấm **Run Task** trực tiếp.
   - **Auto-QA & Auto-Rework:** Tự động chuyển cho QA Agent kiểm tra khi Task sang `In Review`; nếu chưa đạt sẽ tự đẩy về `Rework` cho Agent phụ trách sửa lại (tối đa 3 vòng).
-  - **Budget Cap & Usage:** Đặt trần chi phí USD cho từng Task, tự động cộng dồn chi phí token từ các lượt chạy và dừng/cảnh báo khi vượt ngân sách.
+  - **Budget Cap & Usage:** Đặt trần chi phí USD cho từng Task, tự động cộng dồn chi phí token sau mỗi lượt chạy; khi vượt ngân sách sẽ cảnh báo và chặn các lượt chạy tiếp theo (Run Task, Auto-QA, Auto-Rework). Lượt đang chạy dở vẫn chạy hết vì chi phí chỉ được tính khi lượt đó kết thúc.
   - **Execution Timeline:** Theo dõi lịch sử thực thi theo dòng thời gian (ai làm gì, chuyển trạng thái, QA duyệt, lỗi/rework).
 - **Đồng bộ Jira 2 chiều (chỉ cần API Token):** Đẩy Task/Subtask từ LOOMA lên Jira và kéo ngược (**Pull from Jira**) về LOOMA, tự ánh xạ trạng thái, Subtask và người phụ trách.
 - **Điều khiển & cảnh báo qua Telegram (Long Polling — không cần ngrok/mở port):**
@@ -126,6 +126,25 @@ Trên Windows, sau khi chạy `pnpm package:win`, kết quả nằm trong thư m
 - `release/win-unpacked/Looma.exe` — File thực thi đã giải nén sẵn.
 
 > **Lưu ý trên Windows:** Nếu bộ cài chưa được ký chứng chỉ thương mại, Windows SmartScreen có thể hiện cảnh báo *"Unknown publisher"* → chọn **More info → Run anyway**.
+
+### Phát hành bản cập nhật (auto-update)
+
+App đã cài tự kiểm tra bản mới mỗi giờ tại **GitHub Releases** của repo khai báo trong `electron-builder.yml` (`publish.owner` / `publish.repo`). Nếu repo chưa có Release nào, mục cập nhật trong app sẽ báo lỗi. Mỗi lần phát hành:
+
+1. Tăng `version` trong `package.json` (ví dụ `1.0.1`), rồi chạy `node scripts/record-data-format.mjs` để ghi lại phiên bản này cho bước kiểm tra định dạng dữ liệu.
+2. Chạy `pnpm package:win` (và/hoặc `package:mac`, `package:linux`).
+3. Tạo GitHub Release có tag `v<version>` và tải lên **toàn bộ** các file trong `release/` mà updater cần:
+   - Windows: `*-setup.exe`, `*-setup.exe.blockmap`, `latest.yml`
+   - macOS: `*.dmg`, `*.zip`, `*.zip.blockmap`, `latest-mac.yml`
+   - Linux: `*.AppImage`, `*.deb`, `latest-linux.yml`
+
+Thiếu file `latest*.yml` thì app sẽ không nhận ra bản mới.
+
+> **LOOMA và OpenMausBot gốc trên cùng một máy:** LOOMA dùng chung `appId`, thư mục cài đặt và dữ liệu `~/.openmausbot` với OpenMausBot, nên cài bản này sẽ thay thế bản kia. LOOMA đánh số từ **1.0.0** để luôn cao hơn các bản OpenMausBot 0.1.x, nhờ vậy updater không bao giờ coi bản gốc là "mới hơn". Đừng cài lại OpenMausBot gốc lên máy đang dùng LOOMA: bản gốc mới có thể nâng định dạng dữ liệu lên mức LOOMA chưa đọc được, và LOOMA sẽ từ chối khởi động để bảo vệ dữ liệu.
+
+### Nhận webhook Jira theo thời gian thực (tùy chọn)
+
+Mở **Tasks → Jira Settings → Hiện địa chỉ** để lấy địa chỉ webhook bí mật, rồi dán vào Jira (**Settings → System → WebHooks**). Bộ nhận webhook chỉ nghe trên máy này, nên cần đặt biến môi trường `OMB_WEBHOOK_PUBLIC_URL` thành một địa chỉ `https` công khai (ví dụ Cloudflare Tunnel) trỏ tới nó. Không dùng webhook thì LOOMA vẫn đồng bộ qua nút **Pull from Jira** / Auto-Sync.
 
 ---
 

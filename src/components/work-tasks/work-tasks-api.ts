@@ -137,6 +137,10 @@ export async function deleteWorkTask(idOrKey: string): Promise<{ ok: boolean }> 
   });
 }
 
+export async function fetchJiraWebhookUrl(rotate = false): Promise<{ url: string; publicReachable: boolean }> {
+  return api("/api/work-tasks/jira/webhook-url", rotate ? { method: "POST", body: "{}" } : {});
+}
+
 export async function fetchRoomJiraConfig(roomId: string): Promise<{ config: RoomJiraPublicConfig }> {
   return api(`/api/work-tasks/rooms/${encodeURIComponent(roomId)}/jira`);
 }

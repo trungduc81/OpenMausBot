@@ -159,4 +159,63 @@ describe("TelegramBridgeService (Levels 1, 2 & 3)", () => {
 
     tg.dispose();
   });
+
+  it("denies every command except /myid when Allowed Chat IDs is empty", async () => {
+    const store = createTempStore();
+    store.saveTelegramConfig({
+      enabled: true,
+      botToken: "123456:TEST_TOKEN",
+      allowedChatIds: [],
+      notifyOnBlocked: true,
+      notifyOnBudgetExceeded: true,
+      notifyOnDone: true,
+      notifyOnRework: true,
+      allowRemoteActions: true,
+    });
+
+    const mockFetch: typeof fetch = (async () =>
+      new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 })) as typeof fetch;
+    const dispatched: string[] = [];
+    const tg = new TelegramBridgeService({
+      store,
+      dispatcher: {
+        dispatchToBot: async (params) => {
+          dispatched.push(params.botId);
+          return { ok: true, threadId: "th-1", botId: params.botId };
+        },
+      },
+      group: (id) => (id === "room-1" ? room : undefined),
+      groups: () => [room],
+      botLookup: (id) => bots[id],
+      fetchImpl: mockFetch,
+    });
+
+    const { task } = store.create(
+      { roomId: "room-1", title: "Secret work", assigneeBotId: "dev-1", assigneeName: "Coder" },
+      { actorType: "user", actorName: "Owner" },
+    );
+
+    const status = await tg.handleUpdate({
+      update_id: 1,
+      message: { text: "/status", chat: { id: "777" } },
+    });
+    expect(status.text).toContain("chưa được cấp quyền");
+    expect(status.text).not.toContain(task.key);
+
+    const run = await tg.handleUpdate({
+      update_id: 2,
+      message: { text: `/run ${task.key}`, chat: { id: "777" } },
+    });
+    expect(run.text).toContain("chưa được cấp quyền");
+    expect(dispatched).toHaveLength(0);
+    expect(store.get(task.id)?.status).not.toBe("in-progress");
+
+    const myid = await tg.handleUpdate({
+      update_id: 3,
+      message: { text: "/myid", chat: { id: "777" } },
+    });
+    expect(myid.text).toContain("777");
+
+    tg.dispose();
+  });
 });

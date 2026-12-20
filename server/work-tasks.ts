@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 
@@ -25,7 +25,40 @@ import {
 } from "../shared/work-tasks.ts";
 import { redactSecretsInText } from "../shared/redact.ts";
 import { writeFileAtomic } from "./atomic.ts";
+import { decryptBrowserState, encryptBrowserState } from "./browser-sites.ts";
 import type { ServerFrame } from "../shared/wire.ts";
+
+const LEGACY_SECRETS_FILE = "work-tasks-secrets.json";
+const SECRETS_FILE = "work-tasks-secrets.json.enc";
+const SECRETS_KEY_FILE = "work-tasks-key";
+const JIRA_WEBHOOK_SLOT = "__jira_webhook__";
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** Jira Basic auth carries the API token on every request, so it only travels over https (plain http only to this machine). */
+export function normalizeJiraBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new WorkTaskError(400, `Jira Site URL "${trimmed}" is not a valid URL.`);
+  }
+  if (url.username || url.password) throw new WorkTaskError(400, "Jira Site URL must not contain a user name or password.");
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname))) {
+    throw new WorkTaskError(400, "Jira Site URL must start with https://");
+  }
+  if (url.search || url.hash) throw new WorkTaskError(400, "Jira Site URL must not contain ? or #.");
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+
+const secretDigest = (value: string): Buffer => createHash("sha256").update(value, "utf8").digest();
+
+function actorReviewsTask(actor: WorkTaskActor, task: Pick<AgentTask, "qaBotId">): boolean {
+  if (task.qaBotId) return actor.actorId !== undefined && task.qaBotId === actor.actorId;
+  return Boolean(actor.isQa);
+}
 
 export interface WorkTaskActor {
   actorType: "user" | "agent" | "system";
@@ -209,6 +242,7 @@ const taskSchema = z.object({
   autoQa: z.boolean().optional(),
   qaThreadId: z.string().optional(),
   reworkCount: z.number().int().nonnegative().optional(),
+  awaitingSubtasks: z.boolean().optional(),
   budgetUsd: z.number().finite().positive().optional(),
   usage: usageSchema.optional(),
   reporterType: z.enum(["user", "agent", "system"]),
@@ -340,7 +374,7 @@ export class WorkTaskStore {
 
   constructor(options: WorkTaskStoreOptions) {
     this.file = options.file;
-    this.secretsFile = options.secretsFile ?? join(dirname(options.file), "work-tasks-secrets.json");
+    this.secretsFile = options.secretsFile ?? join(dirname(options.file), SECRETS_FILE);
     this.now = options.now ?? Date.now;
     this.emit = options.emit;
     this.onTaskMutated = options.onTaskMutated;
@@ -371,10 +405,38 @@ export class WorkTaskStore {
     }
   }
 
-  private loadSecrets(): Record<string, string> {
+  private get secretsKeyFile(): string {
+    return join(dirname(this.secretsFile), SECRETS_KEY_FILE);
+  }
+
+  private secretsKey(create: boolean): string | null {
     try {
-      const parsed = secretsFileSchema.safeParse(JSON.parse(readFileSync(this.secretsFile, "utf8")));
+      const existing = readFileSync(this.secretsKeyFile, "utf8").trim();
+      if (/^[a-f0-9]{64}$/u.test(existing)) return existing;
+    } catch {}
+    if (!create) return null;
+    const key = randomBytes(32).toString("hex");
+    mkdirSync(dirname(this.secretsKeyFile), { recursive: true });
+    writeFileAtomic(this.secretsKeyFile, `${key}\n`, { mode: 0o600 });
+    return key;
+  }
+
+  private loadSecrets(): Record<string, string> {
+    const key = this.secretsKey(false);
+    if (key && existsSync(this.secretsFile)) {
+      try {
+        const parsed = secretsFileSchema.safeParse(JSON.parse(decryptBrowserState(readFileSync(this.secretsFile), key)));
+        if (parsed.success) return parsed.data.tokens;
+      } catch {}
+      return {};
+    }
+    const legacy = join(dirname(this.secretsFile), LEGACY_SECRETS_FILE);
+    try {
+      const parsed = secretsFileSchema.safeParse(JSON.parse(readFileSync(legacy, "utf8")));
       if (!parsed.success) return {};
+      this.tokens = parsed.data.tokens;
+      this.saveSecrets();
+      rmSync(legacy, { force: true });
       return parsed.data.tokens;
     } catch {
       return {};
@@ -391,11 +453,33 @@ export class WorkTaskStore {
 
   private saveSecrets(): void {
     mkdirSync(dirname(this.secretsFile), { recursive: true });
+    const key = this.secretsKey(true)!;
     writeFileAtomic(
       this.secretsFile,
-      JSON.stringify({ version: 1, tokens: this.tokens }, null, 2),
+      encryptBrowserState(JSON.stringify({ version: 1, tokens: this.tokens }), key),
       { mode: 0o600 },
     );
+  }
+
+  jiraWebhookSecret(): string {
+    let secret = this.tokens[JIRA_WEBHOOK_SLOT];
+    if (!secret) {
+      secret = randomBytes(24).toString("base64url");
+      this.tokens[JIRA_WEBHOOK_SLOT] = secret;
+      this.saveSecrets();
+    }
+    return secret;
+  }
+
+  rotateJiraWebhookSecret(): string {
+    delete this.tokens[JIRA_WEBHOOK_SLOT];
+    return this.jiraWebhookSecret();
+  }
+
+  jiraWebhookSecretMatches(candidate: string): boolean {
+    const secret = this.tokens[JIRA_WEBHOOK_SLOT];
+    if (!secret || !candidate) return false;
+    return timingSafeEqual(secretDigest(secret), secretDigest(candidate));
   }
 
   private broadcastTask(task: AgentTask): void {
@@ -535,6 +619,25 @@ export class WorkTaskStore {
 
   subtasks(parentTaskId: string): AgentTask[] {
     return this.data.tasks.filter((t) => t.parentTaskId === parentTaskId).map((t) => structuredClone(t));
+  }
+
+  private validParentFor(task: AgentTask, parentRef: string): string {
+    const parent = this.get(parentRef);
+    if (!parent) throw new WorkTaskError(400, `Parent task "${parentRef}" not found.`);
+    if (parent.id === task.id) throw new WorkTaskError(400, "Task cannot be its own parent.");
+    if (parent.roomId !== task.roomId) {
+      throw new WorkTaskError(400, "parentTaskId must reference a task in the same room.");
+    }
+    const seen = new Set<string>();
+    for (let cursor: AgentTask | undefined = parent; cursor?.parentTaskId; ) {
+      if (cursor.parentTaskId === task.id) {
+        throw new WorkTaskError(400, `${parent.key} is a subtask of ${task.key}; it cannot become its parent.`);
+      }
+      if (seen.has(cursor.parentTaskId)) break;
+      seen.add(cursor.parentTaskId);
+      cursor = this.data.tasks.find((t) => t.id === cursor!.parentTaskId);
+    }
+    return parent.id;
   }
 
   hasUnfinishedSubtasks(parentTaskId: string): boolean {
@@ -729,7 +832,7 @@ export class WorkTaskStore {
       {
         actorType: actor.actorType,
         isCoordinator: actor.isCoordinator || (actor.actorId !== undefined && task.coordinatorBotId === actor.actorId),
-        isQa: actor.isQa || (actor.actorId !== undefined && task.qaBotId === actor.actorId),
+        isQa: actorReviewsTask(actor, task),
         isAssignee: actor.actorId !== undefined && task.assigneeBotId === actor.actorId,
       },
       fromStatus,
@@ -753,6 +856,7 @@ export class WorkTaskStore {
     const now = this.now();
     task.status = toStatus;
     task.updatedAt = now;
+    if (toStatus !== "in-progress") task.awaitingSubtasks = undefined;
     if (toStatus === "in-progress" && task.startedAt === undefined) {
       task.startedAt = now;
     }
@@ -812,11 +916,15 @@ export class WorkTaskStore {
     const task = this.data.tasks[idx]!;
     const isCoordinator = Boolean(actor.isCoordinator || (actor.actorId && task.coordinatorBotId === actor.actorId));
     const isAssignee = Boolean(actor.actorId && task.assigneeBotId === actor.actorId);
-    const isQa = Boolean(actor.isQa || (actor.actorId && task.qaBotId === actor.actorId));
+    const isQa = actorReviewsTask(actor, task);
 
     if (actor.actorType === "agent" && !isCoordinator && !isAssignee && !isQa) {
       throw new WorkTaskError(403, "Workers can only update tasks assigned to them.");
     }
+    const nextParentId =
+      patch.parentTaskId === undefined || patch.parentTaskId === null
+        ? patch.parentTaskId
+        : this.validParentFor(task, patch.parentTaskId);
 
     if (patch.assigneeBotId !== undefined && patch.assigneeBotId !== task.assigneeBotId) {
       if (actor.actorType === "agent" && !isCoordinator) {
@@ -863,10 +971,8 @@ export class WorkTaskStore {
         fieldChanges.push(`priority=${patch.priority}`);
       }
     }
-    if (patch.parentTaskId !== undefined) {
-      if (patch.parentTaskId === null) current.parentTaskId = undefined;
-      else if (patch.parentTaskId === current.id) throw new WorkTaskError(400, "Task cannot be its own parent.");
-      else current.parentTaskId = patch.parentTaskId;
+    if (nextParentId !== undefined) {
+      current.parentTaskId = nextParentId ?? undefined;
     }
     if (patch.coordinatorBotId !== undefined) current.coordinatorBotId = patch.coordinatorBotId ?? undefined;
     if (patch.qaBotId !== undefined) current.qaBotId = patch.qaBotId ?? undefined;
@@ -923,7 +1029,14 @@ export class WorkTaskStore {
 
   bindRuntime(
     idOrKey: string,
-    binding: { threadId?: string; qaThreadId?: string; assignmentId?: string; coordinatorBotId?: string; reworkCount?: number },
+    binding: {
+      threadId?: string;
+      qaThreadId?: string;
+      assignmentId?: string;
+      coordinatorBotId?: string;
+      reworkCount?: number;
+      awaitingSubtasks?: boolean;
+    },
   ): AgentTask | undefined {
     const idx = this.findIndex(idOrKey);
     if (idx < 0) return undefined;
@@ -934,6 +1047,9 @@ export class WorkTaskStore {
     if (binding.coordinatorBotId && !task.coordinatorBotId) task.coordinatorBotId = binding.coordinatorBotId;
     if (typeof binding.reworkCount === "number" && Number.isFinite(binding.reworkCount)) {
       task.reworkCount = Math.max(0, Math.floor(binding.reworkCount));
+    }
+    if (binding.awaitingSubtasks !== undefined) {
+      task.awaitingSubtasks = binding.awaitingSubtasks || undefined;
     }
     task.updatedAt = this.now();
     this.save();
@@ -1162,8 +1278,29 @@ export class WorkTaskStore {
     if (idx < 0) return false;
     const [removed] = this.data.tasks.splice(idx, 1);
     this.data.activities = this.data.activities.filter((a) => a.taskId !== removed!.id);
+    const now = this.now();
+    const detached: Array<{ task: AgentTask; activity: TaskActivity }> = [];
+    for (const child of this.data.tasks) {
+      if (child.parentTaskId !== removed!.id) continue;
+      child.parentTaskId = removed!.parentTaskId;
+      if (!child.parentTaskId && child.type === "subtask") child.type = "task";
+      child.updatedAt = now;
+      const activity = this.recordActivity(child, {
+        type: "progress",
+        actor,
+        message: child.parentTaskId
+          ? `Parent ${removed!.key} was deleted; moved under ${this.get(child.parentTaskId)?.key ?? child.parentTaskId}`
+          : `Parent ${removed!.key} was deleted; ${child.key} is now a standalone task`,
+        at: now,
+      });
+      detached.push({ task: child, activity });
+    }
     this.save();
     this.emit?.({ kind: "work-task.deleted", groupId: removed!.roomId, taskId: removed!.id });
+    for (const { task, activity } of detached) {
+      this.broadcastTask(task);
+      this.broadcastActivity(activity);
+    }
     return true;
   }
 
@@ -1197,10 +1334,15 @@ export class WorkTaskStore {
     input: Partial<RoomJiraStoredConfig> & { apiToken?: string | null },
   ): RoomJiraPublicConfig {
     const existing = this.data.jiraConfigs?.[roomId];
+    const baseUrl = input.baseUrl !== undefined ? normalizeJiraBaseUrl(input.baseUrl) : (existing?.baseUrl ?? "");
+    const email = (input.email ?? existing?.email ?? "").trim();
+    const accountChanged =
+      existing !== undefined &&
+      (baseUrl.toLowerCase() !== existing.baseUrl.toLowerCase() || email.toLowerCase() !== existing.email.toLowerCase());
     const next: RoomJiraStoredConfig = {
       enabled: input.enabled ?? existing?.enabled ?? false,
-      baseUrl: (input.baseUrl ?? existing?.baseUrl ?? "").trim().replace(/\/+$/, ""),
-      email: (input.email ?? existing?.email ?? "").trim(),
+      baseUrl,
+      email,
       projectKey: (input.projectKey ?? existing?.projectKey ?? "").trim().toUpperCase(),
       issueType: (input.issueType ?? existing?.issueType ?? "Task").trim() || "Task",
       ...(input.assigneeCustomFieldId !== undefined
@@ -1234,6 +1376,9 @@ export class WorkTaskStore {
       } else {
         this.tokens[roomId] = input.apiToken.trim();
       }
+      this.saveSecrets();
+    } else if (accountChanged && this.tokens[roomId]) {
+      delete this.tokens[roomId];
       this.saveSecrets();
     }
     return this.getRoomJiraConfig(roomId);

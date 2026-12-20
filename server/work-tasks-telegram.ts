@@ -233,7 +233,6 @@ export class TelegramBridgeService {
     const { cmd, rest } = normalizeSlashCommand(rawText);
     if (!cmd.startsWith("/")) return { replied: false };
 
-    // Always allow `/myid` so the user can easily find their Chat ID during setup.
     if (cmd === "/myid") {
       const reply = `Chat ID của bạn là: ${chatId}\nHãy dán ID này vào mục "Allowed Chat IDs" trong cài đặt Telegram của LOOMA.`;
       await this.sendMessage(chatId, reply);
@@ -241,7 +240,8 @@ export class TelegramBridgeService {
     }
 
     const { config } = this.store.getTelegramSecrets();
-    if (config.allowedChatIds.length > 0 && !config.allowedChatIds.includes(chatId)) {
+    // Security invariant: an empty allow-list denies every chat except /myid.
+    if (!config.allowedChatIds.includes(chatId)) {
       const denied = `⛔ Chat ID ${chatId} chưa được cấp quyền truy cập LOOMA.`;
       await this.sendMessage(chatId, denied);
       return { replied: true, text: denied };

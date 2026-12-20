@@ -649,8 +649,8 @@ import { createWebhookRoutes } from "./routes/webhooks.ts";
 import { WorkTaskStore } from "./work-tasks.ts";
 import { JiraSyncService } from "./work-tasks-jira.ts";
 import { TelegramBridgeService } from "./work-tasks-telegram.ts";
-import { createWorkTaskRoutes, handleInternalWorkTaskRoute } from "./routes/work-tasks.ts";
-import { syncTaskOnCoordinateDispatch, syncTaskOnRuntimePark, syncTaskOnRuntimeReport, syncTaskOnRuntimeStart, type WorkTaskDispatcher } from "./work-tasks-runtime.ts";
+import { createJiraWebhookDoor, createWorkTaskRoutes, handleInternalWorkTaskRoute } from "./routes/work-tasks.ts";
+import { installParentTaskRollUp, syncTaskOnCoordinateDispatch, syncTaskOnRuntimePark, syncTaskOnRuntimeReport, syncTaskOnRuntimeStart, type WorkTaskDispatcher } from "./work-tasks-runtime.ts";
 import { withScopeHint } from "./connector-scope-hint.ts";
 import { connectorFileDeps, connectorFileScope, prepareConnectorFiles, withMissingFileHint } from "./connector-files.ts";
 import { createConnectorCards } from "./host/connector-cards.ts";
@@ -9666,12 +9666,13 @@ ROUTES.push(createPerfDiagnosticsRoutes({ text: perf.text, bots: perf.bots })); 
   created: (id, auth) => cloudRoutineAuthors?.wrote(id, auth.kind === "session" ? actorKey(auth) : CLOUD_NOBODY_KEY)
 }));
 
+const jiraWebhookDoor = createJiraWebhookDoor({ tasks: workTasks, jira: jiraSync });
 let webhookIngress: WebhookIngress | null = null;
 let webhookIngressError: string | null = null;
 try {
   webhookIngress = await listenWebhookIngress(webhooks, {
     port: WEBHOOK_PORT, socketPath: process.env.OMB_WEBHOOK_SOCKET?.trim() || undefined, publicBaseUrl: WEBHOOK_PUBLIC_URL,
-    claimRequest: () => { cloudPower?.arrived("/hooks", {}); moveFreeze.assertTurns(); return workspaceMaintenance.request(); }, door: botApi.door,
+    claimRequest: () => { cloudPower?.arrived("/hooks", {}); moveFreeze.assertTurns(); return workspaceMaintenance.request(); }, door: async (req, res, url) => (await jiraWebhookDoor(req, res, url)) || botApi.door(req, res, url),
   });
   const advertised = WEBHOOK_PUBLIC_URL ? ` (advertised as ${webhookIngress.baseUrl})` : "";
   console.log(`openmausbot webhook receiver on http://${webhookIngress.host}:${webhookIngress.port}${webhookIngress.socketServer ? ` and ${process.env.OMB_WEBHOOK_SOCKET?.trim()}` : ""}${advertised}`);
@@ -9717,7 +9718,14 @@ const telegramBridge = new TelegramBridgeService({
   botLookup: (id) => store.bot(id) ?? undefined,
 });
 telegramBridge.start();
-ROUTES.push(createTeamFilesRoutes({ files: teamFilesHost.files, actor: (auth) => auth.kind === "session" && auth.session.email ? { person: personKey(auth.session), admin: auth.scopes.includes("admin") } : null, personName: (person) => teamHost.personName(person), botName: (botId) => store.bot(botId)?.name })); ROUTES.push(createWebhookRoutes({ webhooks, ingress: webhookIngressStatus, visible: (auth) => visibleTo(viewerFor(auth)) }), botApi.routes, createWorkTaskRoutes({ tasks: workTasks, jira: jiraSync, telegram: telegramBridge, dispatcher: workTaskDispatcher, group: (id) => store.group(id), groups: () => store.groups, groupByThread: (t) => store.groupByThread(t), bot: (id) => store.bot(id) ?? undefined, visible: (auth) => visibleTo(viewerFor(auth)), actorName: (auth) => (auth.kind === "session" ? (auth.session.email || auth.session.label || "User") : cfg.profile?.name?.trim() || "User") }));
+installParentTaskRollUp({
+  workTasks,
+  jira: jiraSync,
+  group: (id) => store.group(id),
+  botLookup: (id) => store.bot(id) ?? undefined,
+  dispatcher: workTaskDispatcher,
+});
+ROUTES.push(createTeamFilesRoutes({ files: teamFilesHost.files, actor: (auth) => auth.kind === "session" && auth.session.email ? { person: personKey(auth.session), admin: auth.scopes.includes("admin") } : null, personName: (person) => teamHost.personName(person), botName: (botId) => store.bot(botId)?.name })); ROUTES.push(createWebhookRoutes({ webhooks, ingress: webhookIngressStatus, visible: (auth) => visibleTo(viewerFor(auth)) }), botApi.routes, createWorkTaskRoutes({ tasks: workTasks, jira: jiraSync, telegram: telegramBridge, dispatcher: workTaskDispatcher, group: (id) => store.group(id), groups: () => store.groups, groupByThread: (t) => store.groupByThread(t), bot: (id) => store.bot(id) ?? undefined, visible: (auth) => visibleTo(viewerFor(auth)), actorName: (auth) => (auth.kind === "session" ? (auth.session.email || auth.session.label || "User") : cfg.profile?.name?.trim() || "User"), webhookBase: () => webhookIngressStatus().baseUrl }));
 
 const RUNTIME_KEEP_MS = 30 * 24 * 60 * 60_000;
 let runtimePrunedAt = 0;

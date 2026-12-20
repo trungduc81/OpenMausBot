@@ -71,6 +71,8 @@ export interface AgentTask {
   autoQa?: boolean;
   qaThreadId?: string;
   reworkCount?: number;
+  /** The assignee finished its own turn and the task now waits for its subtasks before review. */
+  awaitingSubtasks?: boolean;
   budgetUsd?: number;
   usage?: AgentTaskUsage;
   reporterType: "user" | "agent" | "system";
@@ -205,15 +207,37 @@ export function canTransitionWorkTask(from: AgentTaskStatus, to: AgentTaskStatus
   return WORK_TASK_TRANSITIONS[from]?.includes(to) ?? false;
 }
 
-const QA_ROLE_PATTERN = /\b(qa|quality|review(?:er)?|test(?:er|ing)?|audit(?:or)?)\b/i;
+/** Shortest chain of allowed transitions from `from` to `to`, never passing through Failed or Cancelled on the way. */
+export function workflowPath(from: AgentTaskStatus, to: AgentTaskStatus): AgentTaskStatus[] | null {
+  if (from === to) return [];
+  const previous = new Map<AgentTaskStatus, AgentTaskStatus>();
+  const queue: AgentTaskStatus[] = [from];
+  while (queue.length) {
+    const current = queue.shift()!;
+    for (const next of WORK_TASK_TRANSITIONS[current] ?? []) {
+      if (next === from || previous.has(next)) continue;
+      previous.set(next, current);
+      if (next === to) {
+        const path: AgentTaskStatus[] = [];
+        for (let step: AgentTaskStatus | undefined = to; step && step !== from; step = previous.get(step)) path.unshift(step);
+        return path;
+      }
+      if (next !== "failed" && next !== "cancelled") queue.push(next);
+    }
+  }
+  return null;
+}
 
+const QA_ROLE_PATTERN = /\b(qa|quality assurance|reviewer|tester|auditor)\b/i;
+
+/** A bot reviews a task when it is the task's chosen QA bot, or, with none chosen, when its role (title) is a QA role. */
 export function isQaBot(
   bot: { id: string; name?: string | null; title?: string | null } | null | undefined,
   task?: Pick<AgentTask, "qaBotId"> | null,
 ): boolean {
   if (!bot) return false;
-  if (task?.qaBotId && task.qaBotId === bot.id) return true;
-  return QA_ROLE_PATTERN.test(`${bot.title ?? ""} ${bot.name ?? ""}`);
+  if (task?.qaBotId) return task.qaBotId === bot.id;
+  return QA_ROLE_PATTERN.test(bot.title ?? "");
 }
 
 export interface ActorTransitionContext {
@@ -242,6 +266,9 @@ export function canActorTransitionWorkTask(
     return { ok: true };
   }
   // Workers cannot self-approve their own tasks as Done.
+  if (ctx.isQa && ctx.isAssignee && from === "in-review" && (to === "done" || to === "rework")) {
+    return { ok: false, reason: "QA cannot review a task it worked on; another QA or the Coordinator must review it." };
+  }
   if (to === "done") {
     if (ctx.isQa && from === "in-review") return { ok: true };
     return {
