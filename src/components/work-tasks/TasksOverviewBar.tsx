@@ -1,10 +1,12 @@
-import { Activity, AlertTriangle, CheckCircle2, Clock, Coins, Eye, Kanban, Layers, PlayCircle } from "lucide-react";
+import { Activity, AlertTriangle, CheckCircle2, Clock, Coins, Eye, Kanban, Layers, PackageCheck, PlayCircle } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import { formatTokens } from "@/lib/usage";
 import type { Bot } from "@/state/store";
 import type { AgentTaskStatus, RoomWorkTaskOverview } from "../../../shared/work-tasks";
 import { BotAvatar } from "../Avatar";
+
+export type TasksViewMode = "board" | "timeline" | "deliverables";
 
 export interface OverviewQuickFilter {
   status?: AgentTaskStatus | "";
@@ -24,8 +26,8 @@ export function TasksOverviewBar({
   members: Bot[];
   activeFilter: OverviewQuickFilter;
   onSelectFilter: (next: OverviewQuickFilter) => void;
-  viewMode?: "board" | "timeline";
-  onChangeViewMode?: (mode: "board" | "timeline") => void;
+  viewMode?: TasksViewMode;
+  onChangeViewMode?: (mode: TasksViewMode) => void;
 }) {
   const memberById = new Map(members.map((m) => [m.id, m]));
 
@@ -202,6 +204,18 @@ export function TasksOverviewBar({
             >
               <Activity size={13} />
               <span>{t("workTasks.view.timeline")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeViewMode("deliverables")}
+              aria-pressed={viewMode === "deliverables"}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors",
+                viewMode === "deliverables" ? "bg-ink font-medium text-app" : "text-ink-secondary hover:text-ink",
+              )}
+            >
+              <PackageCheck size={13} />
+              <span>{t("workTasks.view.deliverables")}</span>
             </button>
           </div>
         )}

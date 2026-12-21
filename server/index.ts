@@ -349,11 +349,13 @@ import {
   searchMemoryFiles,
   SESSION_SEARCH_SYSTEM_PROMPT,
   TASK_WORKSPACES_DIR,
+  WORKSPACES_DIR,
   readMemoryOnlyFromRegularFiles,
   workspaceDir,
   botSettingsFile,
 } from "./workspace.ts";
 import { memoryDate, writeMemoryFile, writeMemoryTopic } from "./workspace.ts";
+import { DeliverableReviewStore } from "./deliverables.ts";
 import {
   beginMemoryTurn,
   endMemoryTurn,
@@ -9725,7 +9727,7 @@ installParentTaskRollUp({
   botLookup: (id) => store.bot(id) ?? undefined,
   dispatcher: workTaskDispatcher,
 });
-ROUTES.push(createTeamFilesRoutes({ files: teamFilesHost.files, actor: (auth) => auth.kind === "session" && auth.session.email ? { person: personKey(auth.session), admin: auth.scopes.includes("admin") } : null, personName: (person) => teamHost.personName(person), botName: (botId) => store.bot(botId)?.name })); ROUTES.push(createWebhookRoutes({ webhooks, ingress: webhookIngressStatus, visible: (auth) => visibleTo(viewerFor(auth)) }), botApi.routes, createWorkTaskRoutes({ tasks: workTasks, jira: jiraSync, telegram: telegramBridge, dispatcher: workTaskDispatcher, group: (id) => store.group(id), groups: () => store.groups, groupByThread: (t) => store.groupByThread(t), bot: (id) => store.bot(id) ?? undefined, visible: (auth) => visibleTo(viewerFor(auth)), actorName: (auth) => (auth.kind === "session" ? (auth.session.email || auth.session.label || "User") : cfg.profile?.name?.trim() || "User"), webhookBase: () => webhookIngressStatus().baseUrl }));
+ROUTES.push(createTeamFilesRoutes({ files: teamFilesHost.files, actor: (auth) => auth.kind === "session" && auth.session.email ? { person: personKey(auth.session), admin: auth.scopes.includes("admin") } : null, personName: (person) => teamHost.personName(person), botName: (botId) => store.bot(botId)?.name })); ROUTES.push(createWebhookRoutes({ webhooks, ingress: webhookIngressStatus, visible: (auth) => visibleTo(viewerFor(auth)) }), botApi.routes, createWorkTaskRoutes({ tasks: workTasks, jira: jiraSync, telegram: telegramBridge, dispatcher: workTaskDispatcher, group: (id) => store.group(id), groups: () => store.groups, groupByThread: (t) => store.groupByThread(t), bot: (id) => store.bot(id) ?? undefined, visible: (auth) => visibleTo(viewerFor(auth)), actorName: (auth) => (auth.kind === "session" ? (auth.session.email || auth.session.label || "User") : cfg.profile?.name?.trim() || "User"), webhookBase: () => webhookIngressStatus().baseUrl, deliverables: { reviews: new DeliverableReviewStore(join(DATA_DIR, "deliverable-reviews.json")), workspacesDir: WORKSPACES_DIR, taskWorkspacesDir: TASK_WORKSPACES_DIR, attachmentsDir: ATTACHMENTS_DIR, dataDir: DATA_DIR, messagesFor: (threadId) => store.messagesFor(threadId) } }));
 
 const RUNTIME_KEEP_MS = 30 * 24 * 60 * 60_000;
 let runtimePrunedAt = 0;

@@ -473,3 +473,47 @@ export function computeRoomTaskOverview(
   };
 }
 
+/** A file a room member produced: in its own folder, the room's folder, a task's folder, or attached in the room chat. */
+export type DeliverableKind = "image" | "video" | "audio" | "document" | "other";
+export type DeliverableSource = "agent-folder" | "room-folder" | "task-folder" | "chat-attachment";
+export type DeliverableDecision = "approved" | "rejected" | "changes_requested";
+/** `revised`: the file changed after the last decision, so it waits for a new one. */
+export type DeliverableStatus = "pending" | DeliverableDecision | "revised";
+
+export interface DeliverableReview {
+  decision: DeliverableDecision;
+  comment?: string;
+  decidedAt: number;
+  decidedBy: string;
+  /** The file's modification time when the decision was made. */
+  fileModifiedAt: number;
+  /** Its size then; a file saved again at the same size and time is the rare case this cannot tell apart. */
+  fileBytes?: number;
+}
+
+export interface DeliverableItem {
+  /** Opaque: the file is only ever reached through this id, never by path. */
+  id: string;
+  roomId: string;
+  botId?: string;
+  botName?: string;
+  name: string;
+  /** Where it is, for people: relative to its folder. */
+  location: string;
+  source: DeliverableSource;
+  taskId?: string;
+  taskKey?: string;
+  /** A task folder's own thread: feedback on its files goes there, where the agent works in that folder. */
+  threadId?: string;
+  kind: DeliverableKind;
+  /** Plain text, markdown or code that can be shown as text. */
+  textual: boolean;
+  bytes: number;
+  modifiedAt: number;
+  status: DeliverableStatus;
+  history: DeliverableReview[];
+  /** Also attached in the room chat by its agent. */
+  sharedInChat?: boolean;
+}
+
+export const DELIVERABLE_DECISIONS: readonly DeliverableDecision[] = ["approved", "rejected", "changes_requested"];

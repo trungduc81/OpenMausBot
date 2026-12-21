@@ -1,3 +1,4 @@
+import { randomUuid } from "@/lib/random-uuid";
 import { api } from "@/state/api";
 import type {
   AgentTask,
@@ -5,6 +6,8 @@ import type {
   AgentTaskPriority,
   AgentTaskStatus,
   AgentTaskType,
+  DeliverableDecision,
+  DeliverableItem,
   RoomJiraPublicConfig,
   RoomTimelineEvent,
   RoomWorkTaskOverview,
@@ -134,6 +137,50 @@ export async function addWorkTaskEvidence(
 export async function deleteWorkTask(idOrKey: string): Promise<{ ok: boolean }> {
   return api(`/api/work-tasks/${encodeURIComponent(idOrKey)}`, {
     method: "DELETE",
+  });
+}
+
+export async function fetchRoomDeliverables(roomId: string): Promise<{ items: DeliverableItem[]; reviewsReadable?: boolean; truncated?: boolean }> {
+  return api(`/api/work-tasks/rooms/${encodeURIComponent(roomId)}/deliverables`);
+}
+
+export async function reviewDeliverable(
+  roomId: string,
+  id: string,
+  decision: DeliverableDecision,
+  /** The version the person looked at: the server refuses the decision if the file moved on since. */
+  version: { modifiedAt: number; bytes: number },
+  comment?: string,
+): Promise<{ item: DeliverableItem }> {
+  return api(`/api/work-tasks/rooms/${encodeURIComponent(roomId)}/deliverables/${encodeURIComponent(id)}/review`, {
+    method: "POST",
+    body: JSON.stringify({ decision, modifiedAt: version.modifiedAt, bytes: version.bytes, ...(comment ? { comment } : {}) }),
+  });
+}
+
+/** The file is reached by its id; `version` (its modification time) keeps a changed file from showing a cached copy. */
+export function deliverableFileUrl(roomId: string, id: string, options: { text?: boolean; download?: boolean; version?: string } = {}): string {
+  const query = new URLSearchParams();
+  if (options.text) query.set("text", "1");
+  if (options.download) query.set("download", "1");
+  if (options.version) query.set("v", options.version);
+  const suffix = query.toString();
+  return `/api/work-tasks/rooms/${encodeURIComponent(roomId)}/deliverables/${encodeURIComponent(id)}/file${suffix ? `?${suffix}` : ""}`;
+}
+
+/** A line from the person in one of a bot's own threads, as the composer sends it. */
+export async function postBotThreadMessage(botId: string, threadId: string, text: string, sendId: string = randomUuid()): Promise<void> {
+  await api(`/api/bots/${encodeURIComponent(botId)}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ text, threadId, sendId }),
+  });
+}
+
+/** A line from the person in the room, as the composer sends it. */
+export async function postRoomMessage(roomId: string, threadId: string, text: string, mentions?: readonly string[], sendId: string = randomUuid()): Promise<void> {
+  await api(`/api/groups/${encodeURIComponent(roomId)}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ text, threadId, sendId, ...(mentions?.length ? { mentions } : {}) }),
   });
 }
 

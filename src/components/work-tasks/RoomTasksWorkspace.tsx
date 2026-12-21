@@ -16,7 +16,8 @@ import { JiraConfigModal } from "./JiraConfigModal";
 import { NewTaskModal } from "./NewTaskModal";
 import { TaskDetailDrawer } from "./TaskDetailDrawer";
 import { TasksBoard, type BoardFilters } from "./TasksBoard";
-import { TasksOverviewBar } from "./TasksOverviewBar";
+import { DeliverablesView } from "./DeliverablesView";
+import { TasksOverviewBar, type TasksViewMode } from "./TasksOverviewBar";
 import { TasksTimelineView } from "./TasksTimelineView";
 import { TelegramConfigModal } from "./TelegramConfigModal";
 import {
@@ -52,7 +53,7 @@ export function RoomTasksWorkspace({
   const [tasks, setTasks] = useState<AgentTask[]>([]);
   const [timelineEvents, setTimelineEvents] = useState<RoomTimelineEvent[]>([]);
   const [timelineLoading, setTimelineLoading] = useState(false);
-  const [viewMode, setViewMode] = useState<"board" | "timeline">("board");
+  const [viewMode, setViewMode] = useState<TasksViewMode>("board");
   const [jiraConfig, setJiraConfig] = useState<RoomJiraPublicConfig | null>(null);
   const [telegramConfig, setTelegramConfig] = useState<TelegramBridgePublicConfig | null>(null);
   const [filters, setFilters] = useState<BoardFilters>(EMPTY_FILTERS);
@@ -196,7 +197,9 @@ export function RoomTasksWorkspace({
         onSelectFilter={(patch) => setFilters((prev) => ({ ...prev, ...patch }))}
       />
 
-      {viewMode === "timeline" ? (
+      {viewMode === "deliverables" ? (
+        <DeliverablesView group={group} members={members} />
+      ) : viewMode === "timeline" ? (
         <TasksTimelineView
           events={timelineEvents}
           members={members}

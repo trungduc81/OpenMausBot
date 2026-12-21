@@ -1079,9 +1079,12 @@ export function GroupView({ group, inForkPanel = false }: { group: Group; inFork
 
       <div ref={splitPaneRef} className="flex min-h-0 flex-1">
       {canShowTasks && tasksOpen ? (
-        <Suspense fallback={<div className="flex h-full flex-1 items-center justify-center"><Loader2 size={20} className="animate-spin text-ink-secondary" /></div>}>
-          <RoomTasksWorkspace group={group} members={members} onSwitchToChat={() => setTasksOpen(false)} />
-        </Suspense>
+        // The room's header is glass over this pane: the workspace starts below it, as the classroom does.
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-app pt-[var(--glass-top,0px)]">
+          <Suspense fallback={<div className="flex h-full flex-1 items-center justify-center"><Loader2 size={20} className="animate-spin text-ink-secondary" /></div>}>
+            <RoomTasksWorkspace group={group} members={members} onSwitchToChat={() => setTasksOpen(false)} />
+          </Suspense>
+        </div>
       ) : (
       <>
       {showClassroom && (
