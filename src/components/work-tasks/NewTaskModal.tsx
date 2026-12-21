@@ -10,6 +10,7 @@ import {
   type AgentTaskType,
 } from "../../../shared/work-tasks";
 import { createWorkTask, runWorkTask } from "./work-tasks-api";
+import { StageCountWarning, parseStagesText } from "./StagePanel";
 
 export function NewTaskModal({
   roomId,
@@ -32,6 +33,7 @@ export function NewTaskModal({
   const [qaBotId, setQaBotId] = useState("");
   const [parentTaskId, setParentTaskId] = useState("");
   const [criteriaText, setCriteriaText] = useState("");
+  const [stagesText, setStagesText] = useState("");
   const [labelsText, setLabelsText] = useState("");
   const [dueDate, setDueDate] = useState("");
   const [budgetText, setBudgetText] = useState("");
@@ -54,6 +56,7 @@ export function NewTaskModal({
         .filter(Boolean);
       const dueAt = dueDate ? new Date(`${dueDate}T23:59:59`).getTime() : undefined;
       const budgetNum = budgetText.trim() ? Number(budgetText.trim()) : undefined;
+      const stages = parseStagesText(stagesText);
       const res = await createWorkTask({
         roomId,
         title: title.trim(),
@@ -62,10 +65,12 @@ export function NewTaskModal({
         priority,
         ...(assigneeBotId ? { assigneeBotId } : {}),
         ...(qaBotId ? { qaBotId } : {}),
-        autoQa,
+        // Steps replace Auto-QA: the owner reviews each step.
+        autoQa: stages.length ? false : autoQa,
         ...(budgetNum && Number.isFinite(budgetNum) && budgetNum > 0 ? { budgetUsd: budgetNum } : {}),
         ...(parentTaskId ? { parentTaskId } : {}),
         ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
+        ...(stages.length ? { stages } : {}),
         ...(labels.length ? { labels } : {}),
         ...(dueAt && Number.isFinite(dueAt) ? { dueAt } : {}),
       });
@@ -232,6 +237,19 @@ export function NewTaskModal({
         </label>
 
         <label className="block space-y-1 text-[12px]">
+          <span className="font-medium text-ink-secondary">{t("workTasks.stage.title")}</span>
+          <textarea
+            rows={3}
+            value={stagesText}
+            onChange={(e) => setStagesText(e.target.value)}
+            placeholder={t("workTasks.stage.placeholder")}
+            className="w-full rounded-lg border border-hairline bg-inset px-3 py-1.5 text-ink"
+          />
+          <span className="block text-[11px] text-ink-tertiary">{t("workTasks.stage.hint")}</span>
+          <StageCountWarning text={stagesText} />
+        </label>
+
+        <label className="block space-y-1 text-[12px]">
           <span className="font-medium text-ink-secondary">{t("workTasks.field.labels")}</span>
           <input
             type="text"
@@ -258,11 +276,12 @@ export function NewTaskModal({
           <label className="flex items-center gap-2 pb-1.5 text-[12px] text-ink">
             <input
               type="checkbox"
-              checked={autoQa}
+              checked={autoQa && !stagesText.trim()}
+              disabled={Boolean(stagesText.trim())}
               onChange={(e) => setAutoQa(e.target.checked)}
               className="rounded border-hairline"
             />
-            <span>{t("workTasks.autoQa.label")}</span>
+            <span>{stagesText.trim() ? t("workTasks.stage.replacesAutoQa") : t("workTasks.autoQa.label")}</span>
           </label>
         </div>
 

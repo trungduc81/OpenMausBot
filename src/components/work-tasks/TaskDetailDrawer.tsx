@@ -47,6 +47,7 @@ import {
   triggerWorkTaskQa,
   updateWorkTask,
 } from "./work-tasks-api";
+import { StagePanel } from "./StagePanel";
 
 function formatTime(ms: number): string {
   return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -70,6 +71,7 @@ export function TaskDetailDrawer({
   onOpenTask,
   onOpenThread,
   onTaskUpdated,
+  onOpenDeliverables,
 }: {
   taskId: string;
   allTasks: AgentTask[];
@@ -79,6 +81,8 @@ export function TaskDetailDrawer({
   onOpenTask: (taskId: string) => void;
   onOpenThread: (task: AgentTask) => void;
   onTaskUpdated: () => void;
+  /** Shows the room's Deliverables, where a waiting step's files are reviewed. */
+  onOpenDeliverables?: () => void;
 }) {
   const [task, setTask] = useState<AgentTask | null>(null);
   const [subtasks, setSubtasks] = useState<AgentTask[]>([]);
@@ -118,16 +122,19 @@ export function TaskDetailDrawer({
     void load();
   }, [load]);
 
-  const handlePatch = async (patch: Parameters<typeof updateWorkTask>[1]) => {
-    if (!task) return;
+  /** True once the change is saved; a refusal is shown here and leaves false. */
+  const handlePatch = async (patch: Parameters<typeof updateWorkTask>[1]): Promise<boolean> => {
+    if (!task) return false;
     setBusy(true);
     setError(null);
     try {
       await updateWorkTask(task.id, patch);
       await load();
       onTaskUpdated();
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -258,7 +265,7 @@ export function TaskDetailDrawer({
               <span>{t("workTasks.action.runTask")}</span>
             </button>
           )}
-          {task && task.status === "in-review" && (
+          {task && task.status === "in-review" && !task.stages?.length && (
             <button
               type="button"
               disabled={busy}
@@ -485,6 +492,17 @@ export function TaskDetailDrawer({
               </div>
             </div>
           </div>
+
+          {/* Steps the owner approves one by one */}
+          <StagePanel
+            task={task}
+            onChanged={() => {
+              void load();
+              onTaskUpdated();
+            }}
+            onSaveStages={(stages) => handlePatch({ stages })}
+            {...(onOpenDeliverables ? { onOpenDeliverables } : {})}
+          />
 
           {/* Acceptance Criteria */}
           <section className="space-y-2">
@@ -771,15 +789,19 @@ export function TaskDetailDrawer({
                 />
               </div>
             )}
-            <label className="flex items-center justify-between gap-2 text-[12px] text-ink">
-              <span>{t("workTasks.autoQa.label")}</span>
-              <input
-                type="checkbox"
-                checked={task.autoQa !== false}
-                disabled={busy}
-                onChange={(e) => void handlePatch({ autoQa: e.target.checked })}
-              />
-            </label>
+            {task.stages?.length ? (
+              <p className="text-[12px] text-ink-tertiary">{t("workTasks.stage.replacesAutoQa")}</p>
+            ) : (
+              <label className="flex items-center justify-between gap-2 text-[12px] text-ink">
+                <span>{t("workTasks.autoQa.label")}</span>
+                <input
+                  type="checkbox"
+                  checked={task.autoQa !== false}
+                  disabled={busy}
+                  onChange={(e) => void handlePatch({ autoQa: e.target.checked })}
+                />
+              </label>
+            )}
           </section>
 
           {/* Jira Integration */}

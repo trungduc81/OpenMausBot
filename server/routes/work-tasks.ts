@@ -7,11 +7,15 @@ import {
   type DeliverableItem,
   isQaBot,
   type AgentTask,
+  type AgentTaskStage,
   type AgentTaskEvidenceType,
   type AgentTaskPriority,
   type AgentTaskStatus,
   type AgentTaskType,
   type TaskActivityType,
+  type DeliverableStageRef,
+  type StageGateView,
+  type StageIncompleteReason,
 } from "../../shared/work-tasks.ts";
 import { chiefLevel } from "../chief-level.ts";
 import type { json as sendJson } from "../harness/http.ts";
@@ -19,9 +23,12 @@ import type { RequestAuth } from "../request-auth.ts";
 import type { BotRecord, GroupRecord } from "../store.ts";
 import type { JiraSyncService } from "../work-tasks-jira.ts";
 import {
+  approveTaskStage,
   dispatchWorkTaskRun,
   maybeTriggerAutoQaReview,
   maybeTriggerAutoRework,
+  reworkTaskStage,
+  submitStageForReview,
   type WorkTaskDispatcher,
 } from "../work-tasks-runtime.ts";
 import type { TelegramBridgeService } from "../work-tasks-telegram.ts";
@@ -37,10 +44,14 @@ import {
   type DeliverableAttachment,
   type DeliverableReviewStore,
   type FoundDeliverable,
+  type UnreadPlace,
 } from "../deliverables.ts";
 import { MESSAGE_FILE_DOWNLOAD_MAX_BYTES, messageFileDisposition, mimeFor } from "../message-file.ts";
 import { WorkTaskError, type WorkTaskActor, type WorkTaskStore } from "../work-tasks.ts";
+import { currentStage, isStagedTask, stageFeedback, stageFiles, stageFolderName, stageVerdict, type StagedTask } from "../work-task-stages.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
+
+type Scanned = { found: FoundDeliverable[]; truncated: boolean; partial: UnreadPlace[] };
 
 export interface WorkTaskRouteDeps {
   tasks: WorkTaskStore;
@@ -256,7 +267,139 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
   // Scans are synchronous: one per room is reused for a moment instead of one per thumbnail or range request.
   /** Scans by room, reused while the room's folders, members and task threads stay the same. Who may see a file is
    * checked on every request, outside this shared cache. */
-  const deliverableScans = new Map<string, { at: number; fingerprint: string; found: FoundDeliverable[]; truncated: boolean }>();
+  const deliverableScans = new Map<string, Scanned & { at: number; fingerprint: string }>();
+  /** The files each wait of a step has shown so far (by stageReviewId), in this process: one that is no longer found
+   * (its agent left the room, its folder went away) leaves the step to a whole-step decision. */
+  const shownInWait = new Map<string, Set<string>>();
+  const SHOWN_WAITS_MAX = 500;
+
+  /** One room's deliverables as one viewer sees them: the shared scan, the viewer's filter, and the waiting steps. */
+  const roomDeliverables = (room: GroupRecord, seen: ReturnType<WorkTaskRouteDeps["visible"]>) => {
+    const { reviews, workspacesDir, taskWorkspacesDir, attachmentsDir, dataDir, messagesFor } = deps.deliverables!;
+    const roomTasks = tasks.list({ roomId: room.id });
+    const folders = roomDeliverableFolders({
+      room, memberIds: room.memberIds, tasks: roomTasks, workspacesDir, taskWorkspacesDir,
+      privateDirs: [attachmentsDir, ...(dataDir ? [dataDir] : [])],
+    });
+    // Any change to where the room's files come from (a member leaves, a folder or a task's thread changes) makes
+    // the cached scan stale at once, whatever its age.
+    const fingerprint = JSON.stringify([
+      room.threadId,
+      (room.tasks ?? []).map((task) => task.threadId),
+      folders.map((folder) => [folder.source, folder.root, folder.botId ?? "", folder.threadId ?? "", folder.taskId ?? "", folder.taskKey ?? ""]),
+    ]);
+    const scan = (maxAgeMs: number): Scanned => {
+      const cached = deliverableScans.get(room.id);
+      if (cached && cached.fingerprint === fingerprint && Date.now() - cached.at <= maxAgeMs) return cached;
+      const fresh = scanDeliverables(room.id, folders, roomAttachments(room, attachmentsDir, messagesFor));
+      deliverableScans.set(room.id, { at: Date.now(), fingerprint, ...fresh });
+      return fresh;
+    };
+    // What this viewer may see: on a Team Cloud another person's conversation is hidden even from an admin.
+    const canSee = (hit: FoundDeliverable): boolean =>
+      (!hit.item.botId || seen.bot(hit.item.botId)) && (!hit.item.threadId || !seen.thread || seen.thread(hit.item.threadId));
+    const toItem = (hit: FoundDeliverable): DeliverableItem => {
+      const history = reviews.history(hit.fileKey);
+      const name = hit.item.botId ? bot(hit.item.botId)?.name : undefined;
+      return { ...hit.item, ...(name ? { botName: name } : {}), history, status: deliverableStatus(history, hit.item.modifiedAt, hit.item.bytes) };
+    };
+    const waitingStages = (): StagedTask[] =>
+      tasks.list({ roomId: room.id }).filter((task): task is StagedTask => isStagedTask(task) && task.status === "in-review" && task.stageAwaitingReview === true);
+    /** The waiting step a file belongs to: at most one, by the rule in stageFiles. */
+    const ownerStep = (hit: FoundDeliverable): StagedTask | undefined => waitingStages().find((task) => stageFiles(task, [hit]).length > 0);
+    const stageRef = (task: StagedTask): DeliverableStageRef => {
+      const { index, stage, count } = currentStage(task);
+      return { taskId: task.id, taskKey: task.key, reviewId: task.stageReviewId ?? "", index, count, title: stage.title };
+    };
+    /** A waiting step's files as this viewer sees them, and whether that is all of them: a scan cut short, or a file
+     * this viewer may not see, leaves the step to a decision on the whole step. */
+    const stageState = (task: StagedTask, scanned: Scanned) => {
+      const all = stageFiles(task, scanned.found);
+      const visible = all.filter(canSee);
+      // A place not read (too deep, unreadable) could hold this step's files: inside its step folder, or in the task's
+      // own folder.
+      const folder = stageFolderName(task, currentStage(task).index).toLowerCase();
+      // A place that could not be read at all (an error, not the depth limit) could hide anything.
+      const unread = scanned.partial.some((place) =>
+        place.reason === "error" ||
+        place.location.toLowerCase().split("/").includes(folder) ||
+        (place.source === "task-folder" && place.taskId === task.id));
+      // Each wait asks for its own decisions: what was decided in an earlier wait (the step before it was done again)
+      // shows as still to review.
+      // Every file this wait has known (shown before, or decided on in it, which survives a restart) must still be found.
+      const found = new Set(all.map((hit) => hit.fileKey));
+      const waitId = task.stageReviewId ?? "";
+      const known = shownInWait.get(waitId) ?? new Set<string>();
+      for (const fileKey of reviews.decidedIn(waitId)) known.add(fileKey);
+      const missing = [...known].some((fileKey) => !found.has(fileKey));
+      if (waitId) {
+        for (const fileKey of found) known.add(fileKey);
+        shownInWait.delete(waitId);
+        shownInWait.set(waitId, known);
+        if (shownInWait.size > SHOWN_WAITS_MAX) shownInWait.delete(shownInWait.keys().next().value!);
+      }
+      const files = visible.map((hit) => {
+        const item = toItem(hit);
+        return item.history.at(-1)?.stageReviewId === task.stageReviewId ? item : { ...item, status: "pending" as const };
+      });
+      // The agent that works on the step left the room: its folders are no longer scanned, so its files of the step are
+      // missing from the list.
+      const agentLeft = task.stageStartedAt !== undefined && Boolean(task.assigneeBotId) && !room.memberIds.includes(task.assigneeBotId!);
+      const incomplete: StageIncompleteReason | undefined = agentLeft
+        ? "agent-left"
+        : missing
+        ? "missing"
+        : unread
+        ? "unreadable"
+        : scanned.truncated
+          ? "large"
+          : task.stageSplit
+            ? "reassigned"
+            : visible.length !== all.length
+              ? "hidden"
+              : undefined;
+      return { files, complete: incomplete === undefined, ...(incomplete ? { incomplete } : {}) };
+    };
+    return { reviews, scan, canSee, toItem, waitingStages, ownerStep, stageRef, stageState };
+  };
+
+  type StageMove = {
+    taskKey: string;
+    outcome: "waiting" | "advanced" | "done" | "sent-back";
+    waiting?: number;
+    /** The step cannot move on by itself (not all of its files are listed): decide on the whole step. */
+    manual?: boolean;
+    dispatched?: boolean;
+    error?: string;
+  };
+
+  /** Moves the waiting step on once the owner has decided on all of its files: every file approved starts the next
+   * step (or finishes the task), anything sent back or rejected has the step done again with the owner's comments.
+   * Only for the very wait the decision was made in, and only when every file of the step is known. */
+  const settleStage = async (view: ReturnType<typeof roomDeliverables>, step: StagedTask, reviewId: string, actor: WorkTaskActor): Promise<StageMove> => {
+    const task = tasks.get(step.id);
+    const waitingHere = { taskKey: step.key, outcome: "waiting" as const };
+    if (!isStagedTask(task) || task.status !== "in-review" || !task.stageAwaitingReview || task.stageReviewId !== reviewId) return waitingHere;
+    const state = view.stageState(task, view.scan(0));
+    const verdict = stageVerdict(state.files);
+    if (verdict.kind === "waiting") return { ...waitingHere, waiting: verdict.waiting };
+    if (verdict.kind === "empty" || !state.complete) return { ...waitingHere, waiting: 0, manual: true };
+    const runtime = { workTasks: tasks, jira, group, botLookup: bot, ...(dispatcher ? { dispatcher } : {}) };
+    try {
+      if (verdict.kind === "approved") {
+        const moved = await approveTaskStage({ ...runtime, taskId: task.id, actor, reviewId, note: `all ${verdict.files} files approved` });
+        return { taskKey: task.key, outcome: moved.outcome, ...(moved.dispatched !== undefined ? { dispatched: moved.dispatched } : {}), ...(moved.error ? { error: moved.error } : {}) };
+      }
+      const back = await reworkTaskStage({ ...runtime, taskId: task.id, actor, reviewId, feedback: verdict.feedback });
+      return { taskKey: task.key, outcome: "sent-back", ...(back.dispatched !== undefined ? { dispatched: back.dispatched } : {}), ...(back.error ? { error: back.error } : {}) };
+    } catch (err) {
+      // Another decision moved the step on first: nothing is left to do here. Any other refusal (unfinished subtasks) is
+      // said, so the step is not left waiting without a reason.
+      if (err instanceof WorkTaskError && err.code === "stage-moved") return waitingHere;
+      if (err instanceof WorkTaskError && err.status === 409) return { ...waitingHere, waiting: 0, manual: true, error: err.message };
+      throw err;
+    }
+  };
 
   return async ({ req, res, url, path, method, auth, json, readBody }: RouteContext) => {
     if (!path.startsWith("/api/work-tasks")) return PASS;
@@ -357,49 +500,56 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
         const roomId = deliverablesMatch[1]!;
         const room = group(roomId);
         if (!room || !seen.group(roomId)) return json(res, 404, { error: "no such room" });
-        const { reviews, workspacesDir, taskWorkspacesDir, attachmentsDir, dataDir, messagesFor } = deps.deliverables;
-        const folders = roomDeliverableFolders({
-          room, memberIds: room.memberIds, tasks: tasks.list({ roomId }), workspacesDir, taskWorkspacesDir,
-          privateDirs: [attachmentsDir, ...(dataDir ? [dataDir] : [])],
-        });
-        // Any change to where the room's files come from (a member leaves, a folder or a task's thread changes) makes
-        // the cached scan stale at once, whatever its age.
-        const fingerprint = JSON.stringify([
-          room.threadId,
-          (room.tasks ?? []).map((task) => task.threadId),
-          folders.map((folder) => [folder.source, folder.root, folder.botId ?? "", folder.threadId ?? "", folder.taskId ?? "", folder.taskKey ?? ""]),
-        ]);
-        const scan = (maxAgeMs: number): { found: FoundDeliverable[]; truncated: boolean } => {
-          const cached = deliverableScans.get(roomId);
-          if (cached && cached.fingerprint === fingerprint && Date.now() - cached.at <= maxAgeMs) return cached;
-          const fresh = scanDeliverables(roomId, folders, roomAttachments(room, attachmentsDir, messagesFor));
-          deliverableScans.set(roomId, { at: Date.now(), fingerprint, ...fresh });
-          return fresh;
-        };
-        // What this viewer may see: on a Team Cloud another person's conversation is hidden even from an admin.
-        const canSee = (hit: FoundDeliverable): boolean =>
-          (!hit.item.botId || seen.bot(hit.item.botId)) && (!hit.item.threadId || !seen.thread || seen.thread(hit.item.threadId));
-        const toItem = (hit: FoundDeliverable): DeliverableItem => {
-          const history = reviews.history(hit.fileKey);
-          const name = hit.item.botId ? bot(hit.item.botId)?.name : undefined;
-          return { ...hit.item, ...(name ? { botName: name } : {}), history, status: deliverableStatus(history, hit.item.modifiedAt, hit.item.bytes) };
-        };
+        let view = roomDeliverables(room, seen);
         const [, , id, sub] = deliverablesMatch;
         if (!id) {
           if (method !== "GET") return json(res, 405, { error: "method not allowed" });
-          const listed = scan(DELIVERABLE_LIST_FRESH_MS);
-          return json(res, 200, { items: listed.found.filter(canSee).map(toItem), reviewsReadable: reviews.readable, truncated: listed.truncated });
+          const listed = view.scan(DELIVERABLE_LIST_FRESH_MS);
+          const items = listed.found.filter(view.canSee).map(view.toItem);
+          // Files of a step waiting for the owner carry that step, and each waiting step says how far the owner got.
+          const stageOf = new Map<string, DeliverableItem>();
+          const gates: StageGateView[] = [];
+          for (const task of view.waitingStages()) {
+            const ref = view.stageRef(task);
+            const { files, complete, incomplete } = view.stageState(task, listed);
+            for (const item of files) stageOf.set(item.id, { ...item, stage: ref });
+            gates.push({
+              ...ref,
+              taskTitle: task.title,
+              complete,
+              ...(incomplete ? { incomplete } : {}),
+              files: files.length,
+              approved: files.filter((item) => item.status === "approved").length,
+              waiting: files.filter((item) => item.status === "pending" || item.status === "revised").length,
+              sentBack: files.filter((item) => item.status === "changes_requested" || item.status === "rejected").length,
+            });
+          }
+          return json(res, 200, {
+            items: items.map((item) => stageOf.get(item.id) ?? item),
+            gates,
+            reviewsReadable: view.reviews.readable,
+            truncated: listed.truncated,
+          });
         }
-        const lookup = (maxAgeMs: number) => scan(maxAgeMs).found.find((one) => one.item.id === id);
+        const lookup = (maxAgeMs: number) => view.scan(maxAgeMs).found.find((one) => one.item.id === id);
         const found = lookup(DELIVERABLE_SCAN_REUSE_MS) ?? lookup(0);
-        const hit = found && canSee(found) ? found : undefined;
+        let hit = found && view.canSee(found) ? found : undefined;
         if (!hit) return json(res, 404, { error: "This file is no longer there." });
         if (sub === "file" && method === "GET") {
           await serveDeliverable(req, res, url, hit);
           return;
         }
         if (sub === "review" && method === "POST") {
-          const body = (await readBody(req)) as { decision?: unknown; comment?: unknown; modifiedAt?: unknown; bytes?: unknown } | null;
+          const body = (await readBody(req)) as { decision?: unknown; comment?: unknown; modifiedAt?: unknown; bytes?: unknown; stageReviewId?: unknown } | null;
+          // The room as it is once the decision has fully arrived: folders, tasks and members may have changed meanwhile,
+          // and a step must be settled against all of its files as they are now.
+          const roomNow = group(roomId);
+          if (!roomNow || !seen.group(roomId)) return json(res, 404, { error: "no such room" });
+          deliverableScans.delete(roomId);
+          view = roomDeliverables(roomNow, seen);
+          const again = view.scan(0).found.find((one) => one.item.id === id);
+          hit = again && view.canSee(again) ? again : undefined;
+          if (!hit) return json(res, 404, { error: "This file is no longer there." });
           const decision = body?.decision;
           if (typeof decision !== "string" || !DELIVERABLE_DECISIONS.includes(decision as DeliverableDecision)) {
             return json(res, 400, { error: "decision must be approved, rejected or changes_requested" });
@@ -420,25 +570,39 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
             deliverableScans.delete(roomId);
             return json(res, 409, { error: "This file changed after you opened it. Look at the new version first.", code: "changed" });
           }
+          // The waiting step this file belongs to, if any, and the decision must be made in that very wait: a page that
+          // still shows an earlier wait (or none) looks again first.
+          const step = view.ownerStep(hit);
+          const sentReviewId = typeof body?.stageReviewId === "string" ? body.stageReviewId : undefined;
+          if ((step && sentReviewId !== step.stageReviewId) || (!step && sentReviewId !== undefined)) {
+            deliverableScans.delete(roomId);
+            return json(res, 409, { error: "The step this file belongs to has moved on since you looked. Look again.", code: "stage-moved" });
+          }
+          const stepRef = step ? view.stageRef(step) : undefined;
           try {
-            reviews.record(hit.fileKey, roomId, {
+            view.reviews.record(hit.fileKey, roomId, {
               decision: decision as DeliverableDecision,
               ...(comment ? { comment } : {}),
               decidedBy: actorName(auth),
               fileModifiedAt: now.modifiedAt,
               fileBytes: now.bytes,
+              ...(step?.stageReviewId ? { stageReviewId: step.stageReviewId } : {}),
             });
           } catch (error) {
             console.error("[deliverables] a decision could not be saved:", error);
             return json(res, 500, {
-              error: reviews.readable
+              error: view.reviews.readable
                 ? "The decision could not be saved. Nothing was changed; try again."
                 : "Your saved decisions could not be read, so new ones are not saved.",
             });
           }
           deliverableScans.delete(roomId);
-          // The answer describes the version that was decided on, which a reused scan may not have seen yet.
-          return json(res, 200, { item: toItem({ ...hit, item: { ...hit.item, modifiedAt: now.modifiedAt, bytes: now.bytes } }) });
+          // Once every file of a waiting step has a decision, the step moves on by itself.
+          const stage = step && sentReviewId ? await settleStage(view, step, sentReviewId, userActor) : undefined;
+          // The answer describes the version that was decided on, which a reused scan may not have seen yet, and keeps
+          // naming the step it was decided in.
+          const decided = view.toItem({ ...hit, item: { ...hit.item, modifiedAt: now.modifiedAt, bytes: now.bytes } });
+          return json(res, 200, { item: stepRef ? { ...decided, stage: stepRef } : decided, ...(stage ? { stage } : {}) });
         }
         return json(res, 405, { error: "method not allowed" });
       }
@@ -546,6 +710,7 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
               ? { budgetUsd: body.budgetUsd }
               : {}),
             ...(Array.isArray(body.acceptanceCriteria) ? { acceptanceCriteria: body.acceptanceCriteria.map(String) } : {}),
+            ...(Array.isArray(body.stages) ? { stages: body.stages as AgentTaskStage[] } : {}),
             ...(Array.isArray(body.labels) ? { labels: body.labels.map(String) } : {}),
             ...(typeof body.dueAt === "number" ? { dueAt: body.dueAt } : {}),
             ...(typeof body.estimate === "number" ? { estimate: body.estimate } : {}),
@@ -561,7 +726,7 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
       }
 
       // Single task routes
-      const taskMatch = path.match(/^\/api\/work-tasks\/([\w-]+)(?:\/(run|qa|comments|evidence|jira\/create|jira\/link|jira\/sync|jira\/pull))?$/);
+      const taskMatch = path.match(/^\/api\/work-tasks\/([\w-]+)(?:\/(run|stage|qa|comments|evidence|jira\/create|jira\/link|jira\/sync|jira\/pull))?$/);
       if (!taskMatch) return PASS;
       const idOrKey = taskMatch[1]!;
       const sub = taskMatch[2];
@@ -581,12 +746,25 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
       if (!sub && method === "PATCH") {
         const body = (await readBody(req)) as Record<string, unknown> | null;
         if (!body || typeof body !== "object") return json(res, 400, { error: "Expected JSON body" });
+        // The task as it is once the request has fully arrived: another request may have run or changed it meanwhile.
+        const existing = tasks.get(idOrKey);
+        if (!existing || !seen.group(existing.roomId)) return json(res, 404, { error: "Task not found" });
         const nextAssigneeId = body.assigneeBotId === null
           ? null
           : typeof body.assigneeBotId === "string"
             ? body.assigneeBotId
             : undefined;
         const nextBot = typeof nextAssigneeId === "string" ? bot(nextAssigneeId) : undefined;
+        // A parent in steps waits for the owner only once its subtasks are done, and a step is handed in by its run: while
+        // the agent still works on it, it cannot be put to review by hand (stop it with Blocked first).
+        if (body.status === "in-review" && isStagedTask(existing) && existing.status !== "in-review") {
+          if (tasks.hasUnfinishedSubtasks(existing.id)) {
+            return json(res, 409, { error: `${existing.key} still has unfinished subtasks; its step can be reviewed once they are done.` });
+          }
+          if (existing.stageRunId) {
+            return json(res, 409, { error: `${existing.key}'s agent is still working on this step; it is handed in when the run ends. Move it to Blocked first to stop it.` });
+          }
+        }
         const updated = tasks.update(
           existing.id,
           {
@@ -613,6 +791,7 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
             ...(typeof body.autoQa === "boolean" ? { autoQa: body.autoQa } : {}),
             ...(body.budgetUsd === null || typeof body.budgetUsd === "number" ? { budgetUsd: body.budgetUsd } : {}),
             ...(Array.isArray(body.acceptanceCriteria) ? { acceptanceCriteria: body.acceptanceCriteria.map(String) } : {}),
+            ...(Array.isArray(body.stages) ? { stages: body.stages as AgentTaskStage[] } : {}),
             ...(Array.isArray(body.labels) ? { labels: body.labels.map(String) } : {}),
             ...(body.dueAt === null || typeof body.dueAt === "number" ? { dueAt: body.dueAt } : {}),
             ...(body.estimate === null || typeof body.estimate === "number" ? { estimate: body.estimate } : {}),
@@ -625,6 +804,11 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
           },
           userActor,
         );
+        // The owner moved a task in steps to review: its current step now waits for the owner's decision (which tells
+        // Jira itself).
+        if (isStagedTask(updated) && updated.status === "in-review" && existing.status !== "in-review" && !updated.stageAwaitingReview) {
+          return json(res, 200, { task: submitStageForReview(tasks, jira, updated, userActor) });
+        }
         maybeTriggerJiraAutoSync(tasks, jira, updated);
         if (dispatcher && updated.status !== existing.status) {
           if (updated.status === "in-review") {
@@ -667,6 +851,33 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
           ...(body?.force === true ? { force: true } : {}),
         });
         return json(res, result.ok ? 200 : 409, result);
+      }
+
+      // The owner decides on the step that waits: approve it (the next step starts) or send it back (done again).
+      if (sub === "stage" && method === "POST") {
+        const body = (await readBody(req).catch(() => null)) as { action?: unknown; comment?: unknown; reviewId?: unknown } | null;
+        const comment = typeof body?.comment === "string" ? body.comment.trim().slice(0, 4000) : "";
+        // The decision names the wait it was made in, so a page showing an earlier wait cannot decide on a later one.
+        if (typeof body?.reviewId !== "string" || !body.reviewId) return json(res, 400, { error: "reviewId (the wait you decided on) is required" });
+        const reviewId = body.reviewId;
+        const room = group(existing.roomId);
+        const runtime = { workTasks: tasks, jira, group, botLookup: bot, ...(dispatcher ? { dispatcher } : {}) };
+        if (body.action === "approve") {
+          const result = await approveTaskStage({ ...runtime, taskId: existing.id, actor: userActor, reviewId, ...(comment ? { note: comment } : {}) });
+          return json(res, 200, result);
+        }
+        if (body.action === "send-back") {
+          // The owner's words first, then what they said about each file of the step that was not approved.
+          const files = isStagedTask(existing) && room && deps.deliverables ? (() => {
+            const view = roomDeliverables(room, seen);
+            return view.stageState(existing, view.scan(0)).files;
+          })() : [];
+          const notApproved = files.filter((item) => item.status === "changes_requested" || item.status === "rejected");
+          const feedback = [comment, notApproved.length ? stageFeedback(notApproved) : ""].filter(Boolean).join("\n\n");
+          const result = await reworkTaskStage({ ...runtime, taskId: existing.id, actor: userActor, reviewId, feedback });
+          return json(res, 200, result);
+        }
+        return json(res, 400, { error: "action must be approve or send-back" });
       }
 
       if (sub === "qa" && method === "POST") {
@@ -734,7 +945,7 @@ export function createWorkTaskRoutes(deps: WorkTaskRouteDeps): RouteHandler {
       return PASS;
     } catch (error) {
       if (error instanceof WorkTaskError) {
-        return json(res, error.status, { error: error.message });
+        return json(res, error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) });
       }
       throw error;
     }
@@ -859,6 +1070,8 @@ export async function handleInternalWorkTaskRoute(ctx: InternalWorkTaskContext):
     }
 
     if (detailMatch && method === "PATCH") {
+      // The body first: everything below works on the task as it is once the request has fully arrived.
+      const body = (await readBody()) as Record<string, unknown> | null;
       const task = tasks.get(detailMatch[1]!);
       if (!task) return json(res, 404, { error: "Task not found" });
       const room = group(task.roomId);
@@ -866,8 +1079,14 @@ export async function handleInternalWorkTaskRoute(ctx: InternalWorkTaskContext):
         return json(res, 403, { error: "Access denied for this task." });
       }
       const actor = resolveActorFor(room, task);
-      const body = (await readBody()) as Record<string, unknown> | null;
       if (!body || typeof body !== "object") return json(res, 400, { error: "Expected JSON body" });
+
+      // A refused status change leaves the whole task as it was, its assignee included.
+      if (typeof body.status === "string" && body.status !== task.status && isStagedTask(task)) {
+        return json(res, 409, {
+          error: `${task.key} is approved step by step by its owner: leave its status alone. Your run ending hands the step in.`,
+        });
+      }
 
       let latest = task;
 
@@ -885,6 +1104,8 @@ export async function handleInternalWorkTaskRoute(ctx: InternalWorkTaskContext):
         );
       }
 
+      // A task in steps moves only by its runs and its owner's decisions (checked above, before anything changed): an
+      // agent's status change would hand in, stop or disown a run behind the owner's back.
       if (typeof body.status === "string" && body.status !== latest.status) {
         const nextStatus = body.status as AgentTaskStatus;
         if ((nextStatus === "in-review" || nextStatus === "done") && tasks.hasUnfinishedSubtasks(latest.id)) {

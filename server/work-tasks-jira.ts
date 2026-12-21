@@ -636,12 +636,15 @@ export class JiraSyncService {
   }
 
   private applyRemoteFieldsToTask(
-    task: AgentTask,
+    snapshot: AgentTask,
     issueKey: string,
     fields: Record<string, unknown>,
     config: RoomJiraStoredConfig | undefined,
     actor: WorkTaskActor,
   ): AgentTask | undefined {
+    // The task as it is now, not as it was when the request to Jira went out: its steps or status may have changed since.
+    const task = this.store.get(snapshot.id);
+    if (!task) return undefined;
     const jiraStatus = (fields.status as { name?: string } | undefined)?.name;
     const mappedStatus = jiraStatus && config ? this.mapJiraStatusToLooma(config, jiraStatus) : undefined;
     const priorityName = (fields.priority as { name?: string } | undefined)?.name;
@@ -650,7 +653,15 @@ export class JiraSyncService {
     const agentHint = extractLogicalAgentHint(fields, config);
     const matchedBot = agentHint && this.resolveRoomBot ? this.resolveRoomBot(task.roomId, agentHint) : undefined;
 
-    if (matchedBot && matchedBot.id !== task.assigneeBotId) {
+    const stepRunning = Boolean(task.stages?.length && task.stageRunId && (task.status === "in-progress" || task.status === "in-review"));
+    if (matchedBot && matchedBot.id !== task.assigneeBotId && stepRunning) {
+      // A step being worked on keeps its agent: the owner stops the run in LOOMA first.
+      this.store.addActivity(
+        task.id,
+        { type: "jira-synced", message: `Ignored Jira assignee ${matchedBot.name} from ${issueKey}: ${task.key}'s current step is being worked on` },
+        actor,
+      );
+    } else if (matchedBot && matchedBot.id !== task.assigneeBotId) {
       this.store.assign(
         task.id,
         {
@@ -666,7 +677,21 @@ export class JiraSyncService {
       this.store.update(task.id, { priority: nextPriority }, actor);
     }
 
-    if (mappedStatus && mappedStatus !== task.status) {
+    const openSubtask = mappedStatus === "done" && mappedStatus !== task.status ? this.store.openStagedSubtask(task.id) : undefined;
+    let refusedStatus: string | undefined;
+    if (openSubtask) {
+      // Done would be refused at the end, after the steps on the way had already moved the task (and lost a parent's
+      // wait for its subtasks): nothing moves, and the refusal is kept as this sync's error.
+      refusedStatus = `Ignored Jira status "${jiraStatus}" from ${issueKey}: ${task.key} has a subtask in steps, ${openSubtask.key}, that is not finished yet`;
+      this.store.addActivity(task.id, { type: "jira-synced", message: refusedStatus }, actor);
+    } else if (mappedStatus && mappedStatus !== task.status && task.stages?.length) {
+      // A task in steps moves only by its runs and the owner's decisions in LOOMA, never by a Jira status.
+      this.store.addActivity(
+        task.id,
+        { type: "jira-synced", message: `Ignored Jira status "${jiraStatus}" from ${issueKey}: ${task.key} is approved step by step in LOOMA` },
+        actor,
+      );
+    } else if (mappedStatus && mappedStatus !== task.status) {
       const steps = workflowPath(task.status, mappedStatus);
       if (!steps) {
         this.store.addActivity(
@@ -700,7 +725,7 @@ export class JiraSyncService {
       lastRemoteUpdatedAt: Number.isFinite(remoteUpdatedMs) ? remoteUpdatedMs : this.now(),
       lastSyncedFingerprint: taskSyncFingerprint(refreshed),
       lastSyncDirection: "pull",
-      lastError: undefined,
+      lastError: refusedStatus,
     });
   }
 

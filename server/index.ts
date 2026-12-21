@@ -13957,6 +13957,9 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           const room = target.groupId ? destination : undefined;
           try {
             requireActiveInternalCapability();
+            // A task in steps runs only by Run and moves on only by its owner's decisions, never by a coordinator.
+            const stepped = call.workTaskId ? workTasks.get(call.workTaskId) : undefined;
+            if (stepped?.stages?.length) throw new Error(`${stepped.key} is approved step by step by its owner; it runs from Tasks, not through coordinate_bots.`);
             const recipient = store.bot(target.botId);
             if (!recipient) throw new Error("The recipient no longer exists");
             // Work a person's request hands on opens in the receiving bot's chat with them when it may use their own apps.

@@ -123,14 +123,36 @@ describe("scanning what room members produced", () => {
     expect(storedAttachmentName("abc123.mp4", attachments)).toBeNull();
   });
 
-  it("keeps the newest files of a big folder", () => {
+  it("keeps the newest files of a big folder, and says the list is not complete", () => {
     const paths = layout();
     for (let i = 0; i < DELIVERABLES_MAX_PER_SOURCE + 40; i++) write(join(paths.workspaces, "dev-1", "a-old", `old-${i}.txt`), "x", 1_000_000_000 + i);
     write(join(paths.workspaces, "dev-1", "z-new", "report.md"), "fresh", 1_900_000_000);
     const { found, truncated } = scanDeliverables("room-1", folders(paths, ["dev-1"]), []);
     expect(found).toHaveLength(DELIVERABLES_MAX_PER_SOURCE);
     expect(found[0]!.item.location).toBe("z-new/report.md");
-    expect(truncated).toBe(false);
+    expect(truncated).toBe(true);
+  });
+
+  it("names the places it could not read: too deep, or not readable at all, but not a folder that is simply absent", () => {
+    const paths = layout();
+    write(join(paths.workspaces, "dev-1", "a", "b", "c", "d", "deep.md"), "deep");
+    // A task folder that is there but cannot be read (here: a file where the folder should be).
+    write(join(paths.taskWorkspaces, "dev-1", "th-broken"), "not a folder");
+    const { partial } = scanDeliverables(
+      "room-1",
+      folders(paths, ["dev-1", "qa-1"], [
+        { id: "t1", key: "LOOMA-1", assigneeBotId: "dev-1", threadId: "th-task" },
+        { id: "t2", key: "LOOMA-2", assigneeBotId: "dev-1", threadId: "th-broken" },
+        { id: "t3", key: "LOOMA-3", assigneeBotId: "dev-1", threadId: "th-not-yet" },
+      ]),
+      [],
+    );
+    expect(partial).toEqual(expect.arrayContaining([
+      { source: "agent-folder", location: "a/b/c/d", reason: "depth" },
+      { source: "task-folder", taskId: "t2", location: "", reason: "error" },
+    ]));
+    // qa-1 has no folder at all: nothing is missing there.
+    expect(partial.filter((place) => place.reason === "error")).toHaveLength(1);
   });
 
   it("says when a folder was only partly scanned", () => {

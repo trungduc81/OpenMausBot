@@ -53,6 +53,15 @@ export interface AgentTaskUsage {
   lastUpdatedAt?: number;
 }
 
+/** One step of a task the owner approves before the next one starts (a rough storyboard before the detailed design). */
+export interface AgentTaskStage {
+  title: string;
+  /** What this step should produce, in the owner's words. */
+  instructions?: string;
+}
+
+export const MAX_TASK_STAGES = 10;
+
 export interface AgentTask {
   id: string;
   key: string;
@@ -73,6 +82,23 @@ export interface AgentTask {
   reworkCount?: number;
   /** The assignee finished its own turn and the task now waits for its subtasks before review. */
   awaitingSubtasks?: boolean;
+  /** Steps the owner approves one by one; with stages, the owner's review replaces Auto-QA. */
+  stages?: AgentTaskStage[];
+  /** The step being worked on or waiting for review (0-based). */
+  stageIndex?: number;
+  /** When work on the current step began: files changed since then belong to it. */
+  stageStartedAt?: number;
+  /** The current step's run finished and the task waits for the owner's decision. */
+  stageAwaitingReview?: boolean;
+  /** Names one wait for the owner: a decision made on an earlier wait (another window, an old page) is refused. */
+  stageReviewId?: string;
+  /** Names the run working on the current step: what an earlier run reports when it ends is ignored. */
+  stageRunId?: string;
+  /** The owner's comments for the step being done again, kept until that run is handed in. */
+  stageFeedback?: string;
+  /** The current step was worked on by more than one agent (it was given to another one mid-way): files of the earlier
+   * agent may not be listed, so the step waits for a decision on the whole step. */
+  stageSplit?: boolean;
   budgetUsd?: number;
   usage?: AgentTaskUsage;
   reporterType: "user" | "agent" | "system";
@@ -489,6 +515,8 @@ export interface DeliverableReview {
   fileModifiedAt: number;
   /** Its size then; a file saved again at the same size and time is the rare case this cannot tell apart. */
   fileBytes?: number;
+  /** The wait of a step the decision was made in: a step counts only the decisions made in its current wait. */
+  stageReviewId?: string;
 }
 
 export interface DeliverableItem {
@@ -514,6 +542,35 @@ export interface DeliverableItem {
   history: DeliverableReview[];
   /** Also attached in the room chat by its agent. */
   sharedInChat?: boolean;
+  /** The step of a task in steps this file belongs to, while that step waits for the owner's review. */
+  stage?: DeliverableStageRef;
+}
+
+export interface DeliverableStageRef {
+  taskId: string;
+  taskKey: string;
+  /** The wait this file is reviewed in; decisions send it back so a stale one is refused. */
+  reviewId: string;
+  /** 0-based. */
+  index: number;
+  count: number;
+  title: string;
+}
+
+/** A step of a task in steps that waits for the owner, with how far the owner got through its files. */
+export type StageIncompleteReason = "large" | "unreadable" | "hidden" | "reassigned" | "agent-left" | "missing";
+
+export interface StageGateView extends DeliverableStageRef {
+  taskTitle: string;
+  /** False when the step's files may not all be listed (a big folder, files this viewer cannot see): the step then
+   * waits for a decision on the whole step instead of moving on by itself. */
+  complete: boolean;
+  /** Why not every file may be listed, when complete is false, so the owner can tell what to do about it. */
+  incomplete?: StageIncompleteReason;
+  files: number;
+  approved: number;
+  waiting: number;
+  sentBack: number;
 }
 
 export const DELIVERABLE_DECISIONS: readonly DeliverableDecision[] = ["approved", "rejected", "changes_requested"];

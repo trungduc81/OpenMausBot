@@ -2,6 +2,7 @@ import { randomUuid } from "@/lib/random-uuid";
 import { api } from "@/state/api";
 import type {
   AgentTask,
+  AgentTaskStage,
   AgentTaskEvidenceType,
   AgentTaskPriority,
   AgentTaskStatus,
@@ -11,6 +12,7 @@ import type {
   RoomJiraPublicConfig,
   RoomTimelineEvent,
   RoomWorkTaskOverview,
+  StageGateView,
   TaskActivity,
   TelegramBridgePublicConfig,
 } from "../../../shared/work-tasks";
@@ -55,6 +57,7 @@ export async function createWorkTask(input: {
   qaBotId?: string;
   autoQa?: boolean;
   budgetUsd?: number;
+  stages?: AgentTaskStage[];
   acceptanceCriteria?: string[];
   labels?: string[];
   dueAt?: number;
@@ -81,6 +84,7 @@ export async function updateWorkTask(
     autoQa?: boolean;
     budgetUsd?: number | null;
     acceptanceCriteria?: string[];
+    stages?: AgentTaskStage[];
     labels?: string[];
     dueAt?: number | null;
     dependencies?: string[];
@@ -140,8 +144,34 @@ export async function deleteWorkTask(idOrKey: string): Promise<{ ok: boolean }> 
   });
 }
 
-export async function fetchRoomDeliverables(roomId: string): Promise<{ items: DeliverableItem[]; reviewsReadable?: boolean; truncated?: boolean }> {
+export async function fetchRoomDeliverables(roomId: string): Promise<{ items: DeliverableItem[]; gates?: StageGateView[]; reviewsReadable?: boolean; truncated?: boolean }> {
   return api(`/api/work-tasks/rooms/${encodeURIComponent(roomId)}/deliverables`);
+}
+
+/** What a decision on a file did to the step of a task in steps it belongs to. */
+export interface StageOutcome {
+  taskKey: string;
+  outcome: "waiting" | "advanced" | "done" | "sent-back";
+  waiting?: number;
+  /** The step cannot move on by itself: decide on the whole step. */
+  manual?: boolean;
+  /** False when the next run could not start; error says why. */
+  dispatched?: boolean;
+  error?: string;
+}
+
+/** The owner's decision on the step of a task that waits: approve it or send it back with a comment. */
+export async function decideTaskStage(
+  taskId: string,
+  action: "approve" | "send-back",
+  /** The wait being decided on (AgentTask.stageReviewId): a decision for an earlier wait is refused. */
+  reviewId: string,
+  comment?: string,
+): Promise<{ task: AgentTask; outcome?: "advanced" | "done"; dispatched?: boolean; error?: string }> {
+  return api(`/api/work-tasks/${encodeURIComponent(taskId)}/stage`, {
+    method: "POST",
+    body: JSON.stringify({ action, reviewId, ...(comment ? { comment } : {}) }),
+  });
 }
 
 export async function reviewDeliverable(
@@ -151,10 +181,12 @@ export async function reviewDeliverable(
   /** The version the person looked at: the server refuses the decision if the file moved on since. */
   version: { modifiedAt: number; bytes: number },
   comment?: string,
-): Promise<{ item: DeliverableItem }> {
+  /** The wait of the step the file belongs to, as the page showed it. */
+  stageReviewId?: string,
+): Promise<{ item: DeliverableItem; stage?: StageOutcome }> {
   return api(`/api/work-tasks/rooms/${encodeURIComponent(roomId)}/deliverables/${encodeURIComponent(id)}/review`, {
     method: "POST",
-    body: JSON.stringify({ decision, modifiedAt: version.modifiedAt, bytes: version.bytes, ...(comment ? { comment } : {}) }),
+    body: JSON.stringify({ decision, modifiedAt: version.modifiedAt, bytes: version.bytes, ...(comment ? { comment } : {}), ...(stageReviewId ? { stageReviewId } : {}) }),
   });
 }
 

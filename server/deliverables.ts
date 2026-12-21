@@ -5,7 +5,7 @@
 // members attached in the room's chat. A file is only ever reached by an opaque id that a scan maps back to a path
 // inside one of those folders; the renderer never names a path.
 import { createHash } from "node:crypto";
-import { constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, type Dirent } from "node:fs";
+import { constants, lstatSync, statSync, mkdirSync, readdirSync, readFileSync, realpathSync, type Dirent } from "node:fs";
 import { open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
@@ -143,13 +143,34 @@ export interface FoundDeliverable {
 
 interface Walked { abs: string; rel: string; size: number; mtime: number }
 
-function walk(root: string, skipTop: ReadonlySet<string>, excluded: readonly string[] = []): { files: Walked[]; truncated: boolean } {
+/** At most this many unread places are named per folder; past that the folder counts as cut short. */
+const PARTIAL_MAX = 100;
+
+function walk(
+  root: string,
+  skipTop: ReadonlySet<string>,
+  excluded: readonly string[] = [],
+): { files: Walked[]; truncated: boolean; partial: Array<{ location: string; reason: UnreadReason }> } {
   let kept: Walked[] = [];
   let visited = 0;
   let truncated = false;
+  // Places inside the folder that could hold files but were not read (too deep, or unreadable), by relative path. A
+  // place that is simply gone (removed while scanning) is not one.
+  const partial: Array<{ location: string; reason: UnreadReason }> = [];
+  const unread = (abs: string, reason: UnreadReason) => {
+    if (partial.length >= PARTIAL_MAX) truncated = true;
+    else partial.push({ location: relative(root, abs).split(sep).join("/"), reason });
+  };
+  const failed = (abs: string, error: unknown) => {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") unread(abs, "error");
+  };
+  // Older files left out of a large folder make the list incomplete too: a step must not move on by itself then.
   const keepNewest = () => {
     kept.sort((a, b) => b.mtime - a.mtime);
-    if (kept.length > DELIVERABLES_MAX_PER_SOURCE) kept = kept.slice(0, DELIVERABLES_MAX_PER_SOURCE);
+    if (kept.length > DELIVERABLES_MAX_PER_SOURCE) {
+      kept = kept.slice(0, DELIVERABLES_MAX_PER_SOURCE);
+      truncated = true;
+    }
   };
   const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
   walking: while (stack.length) {
@@ -160,7 +181,9 @@ function walk(root: string, skipTop: ReadonlySet<string>, excluded: readonly str
       // still resolve to itself.
       if (depth > 0 && !samePath(canonicalSync(dir), dir)) continue;
       entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      // The folder itself too: a folder that cannot be read hides all of its files.
+      failed(dir, error);
       continue;
     }
     for (const entry of entries) {
@@ -170,7 +193,9 @@ function walk(root: string, skipTop: ReadonlySet<string>, excluded: readonly str
       const abs = join(dir, name);
       if (entry.isDirectory()) {
         if (excluded.some((folder) => inside(folder, abs))) continue;
-        if (!SKIPPED_DIRS.has(name.toLowerCase()) && depth + 1 < DELIVERABLES_MAX_DEPTH) stack.push({ dir: abs, depth: depth + 1 });
+        if (SKIPPED_DIRS.has(name.toLowerCase())) continue;
+        if (depth + 1 < DELIVERABLES_MAX_DEPTH) stack.push({ dir: abs, depth: depth + 1 });
+        else unread(abs, "depth");
         continue;
       }
       if (!entry.isFile() || SENSITIVE_NAME.test(name)) continue;
@@ -183,14 +208,27 @@ function walk(root: string, skipTop: ReadonlySet<string>, excluded: readonly str
         const info = lstatSync(abs);
         if (!info.isFile()) continue;
         kept.push({ abs, rel: relative(root, abs).split(sep).join("/"), size: info.size, mtime: Math.floor(info.mtimeMs) });
-      } catch {
+      } catch (error) {
+        failed(abs, error);
         continue;
       }
       if (kept.length >= DELIVERABLES_MAX_PER_SOURCE * 2) keepNewest();
     }
   }
   keepNewest();
-  return { files: kept, truncated };
+  return { files: kept, truncated, partial };
+}
+
+export type UnreadReason = "depth" | "error";
+
+/** A place in a scanned folder that was not read: a step whose files could be there does not move on by itself. */
+export interface UnreadPlace {
+  source: DeliverableSource;
+  taskId?: string;
+  /** Path inside the scanned folder, with "/" separators ("" is the folder itself). */
+  location: string;
+  /** Too deep to scan, or not readable (any error but the place being gone). */
+  reason: UnreadReason;
 }
 
 /** Every deliverable in a room's folders and chat, newest first. A file attached in chat that came from a scanned
@@ -199,10 +237,11 @@ export function scanDeliverables(
   roomId: string,
   folders: readonly DeliverableFolder[],
   attachments: readonly DeliverableAttachment[],
-): { found: FoundDeliverable[]; truncated: boolean } {
+): { found: FoundDeliverable[]; truncated: boolean; partial: UnreadPlace[] } {
   const found = new Map<string, FoundDeliverable>();
   const seenRoots = new Set<string>();
   let truncated = false;
+  const partial: UnreadPlace[] = [];
   // Agents' and tasks' own folders first: a file that is also under a room's folder is listed with its owner.
   const ordered = [...folders.filter((folder) => folder.source !== "room-folder"), ...folders.filter((folder) => folder.source === "room-folder")];
   for (const folder of ordered) {
@@ -215,7 +254,11 @@ export function scanDeliverables(
         const expected = join(canonicalSync(folder.parent), relative(folder.parent, folder.root));
         if (!samePath(rootReal, expected)) continue;
       }
-    } catch {
+    } catch (error) {
+      // A folder that is not there yet is expected; one that is there but cannot be read hides its files.
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        partial.push({ source: folder.source, ...(folder.taskId ? { taskId: folder.taskId } : {}), location: "", reason: "error" });
+      }
       continue;
     }
     const excluded = (folder.exclude ?? []).flatMap((path) => {
@@ -232,6 +275,7 @@ export function scanDeliverables(
     const skipTop = folder.source === "task-folder" ? new Set([...INTERNAL_TOP, "skills", "inbox"]) : INTERNAL_TOP;
     const walked = walk(rootReal, skipTop, excluded);
     truncated ||= walked.truncated;
+    for (const place of walked.partial) partial.push({ source: folder.source, ...(folder.taskId ? { taskId: folder.taskId } : {}), ...place });
     for (const file of walked.files) {
       const fileKey = deliverableFileKey(file.abs);
       if (found.has(fileKey)) continue;
@@ -301,7 +345,7 @@ export function scanDeliverables(
       },
     });
   }
-  return { found: [...found.values()].sort((a, b) => b.item.modifiedAt - a.item.modifiedAt), truncated };
+  return { found: [...found.values()].sort((a, b) => b.item.modifiedAt - a.item.modifiedAt), truncated, partial };
 }
 
 /** The key of a file a chat attachment was copied from, where it really is (a scanned folder is keyed that way). */
@@ -349,7 +393,17 @@ export function roomDeliverableFolders(input: {
   privateDirs?: readonly string[];
   exists?: (path: string) => boolean;
 }): DeliverableFolder[] {
-  const exists = input.exists ?? existsSync;
+  // A folder that cannot be checked (no permission on the way to it) is kept: the scan then says it could not read it,
+  // instead of the folder silently not being there.
+  const exists = input.exists ?? ((path: string) => {
+    try {
+      statSync(path);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      return code !== "ENOENT" && code !== "ENOTDIR";
+    }
+  });
   const members = new Set(input.memberIds);
   const folders: DeliverableFolder[] = [];
   const roomFolders = new Set<string>();
@@ -387,6 +441,7 @@ const reviewSchema = z.object({
   decidedBy: z.string().max(200),
   fileModifiedAt: z.number().finite(),
   fileBytes: z.number().finite().optional(),
+  stageReviewId: z.string().max(64).optional(),
 });
 
 const fileSchema = z.object({
@@ -426,7 +481,19 @@ export class DeliverableReviewStore {
     return structuredClone(this.data.reviews[fileKey]?.history ?? []);
   }
 
-  record(fileKey: string, roomId: string, input: { decision: DeliverableDecision; comment?: string; decidedBy: string; fileModifiedAt: number; fileBytes?: number }): DeliverableReview[] {
+  /** The files (by deliverableFileKey) with a decision made in the given wait of a step. */
+  decidedIn(stageReviewId: string): string[] {
+    if (!stageReviewId) return [];
+    return Object.entries(this.data.reviews)
+      .filter(([, entry]) => entry.history.some((review) => review.stageReviewId === stageReviewId))
+      .map(([fileKey]) => fileKey);
+  }
+
+  record(
+    fileKey: string,
+    roomId: string,
+    input: { decision: DeliverableDecision; comment?: string; decidedBy: string; fileModifiedAt: number; fileBytes?: number; stageReviewId?: string },
+  ): DeliverableReview[] {
     if (!this.ok) throw Object.assign(new Error("Saved deliverable reviews are unreadable; nothing was changed."), { status: 500 });
     const comment = input.comment?.trim().slice(0, 4000);
     const review: DeliverableReview = {
@@ -436,6 +503,7 @@ export class DeliverableReviewStore {
       decidedBy: input.decidedBy.slice(0, 200),
       fileModifiedAt: input.fileModifiedAt,
       ...(input.fileBytes !== undefined ? { fileBytes: input.fileBytes } : {}),
+      ...(input.stageReviewId ? { stageReviewId: input.stageReviewId.slice(0, 64) } : {}),
     };
     const existing = this.data.reviews[fileKey];
     const history = [...(existing?.history ?? []), review].slice(-DELIVERABLE_HISTORY_MAX);

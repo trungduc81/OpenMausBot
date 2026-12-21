@@ -239,6 +239,10 @@ export function RoomTasksWorkspace({
           onClose={() => setSelectedTaskId(null)}
           onOpenTask={(id) => setSelectedTaskId(id)}
           onOpenThread={handleOpenThread}
+          onOpenDeliverables={() => {
+            setSelectedTaskId(null);
+            setViewMode("deliverables");
+          }}
           onTaskUpdated={() => {
             void load();
             void loadTimeline();

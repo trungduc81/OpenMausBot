@@ -7,9 +7,11 @@ import {
   AGENT_TASK_PRIORITIES,
   AGENT_TASK_STATUSES,
   AGENT_TASK_TYPES,
+  MAX_TASK_STAGES,
   canActorTransitionWorkTask,
   isTaskOverBudget,
   type AgentTask,
+  type AgentTaskStage,
   type AgentTaskEvidence,
   type AgentTaskEvidenceType,
   type AgentTaskExternalLink,
@@ -110,6 +112,7 @@ export interface CreateWorkTaskInput {
   qaBotId?: string;
   autoQa?: boolean;
   budgetUsd?: number;
+  stages?: AgentTaskStage[];
   acceptanceCriteria?: string[];
   labels?: string[];
   dueAt?: number;
@@ -136,6 +139,8 @@ export interface UpdateWorkTaskInput {
   qaBotId?: string | null;
   autoQa?: boolean;
   budgetUsd?: number | null;
+  /** The owner's steps; an empty list turns steps off. */
+  stages?: AgentTaskStage[];
   acceptanceCriteria?: string[];
   labels?: string[];
   dueAt?: number | null;
@@ -165,11 +170,24 @@ export interface WorkTaskFilter {
 
 export class WorkTaskError extends Error {
   readonly status: number;
+  /** A stable name for errors the page acts on, such as "stage-moved". */
+  readonly code?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.name = "WorkTaskError";
     this.status = status;
+    if (code) this.code = code;
+  }
+}
+
+/** The longest comments kept for a step done again; longer ones are cut, the same for the run now and a later one. */
+export const STAGE_FEEDBACK_MAX = 8000;
+
+/** A task in steps whose current step is being worked on keeps its agent until the owner stops the run. */
+function assertNoStepRunning(task: AgentTask): void {
+  if (task.stages?.length && task.stageRunId && (task.status === "in-progress" || task.status === "in-review")) {
+    throw new WorkTaskError(409, `${task.key} is working on its current step; move it to Blocked before giving it to another agent.`);
   }
 }
 
@@ -243,6 +261,14 @@ const taskSchema = z.object({
   qaThreadId: z.string().optional(),
   reworkCount: z.number().int().nonnegative().optional(),
   awaitingSubtasks: z.boolean().optional(),
+  stages: z.array(z.object({ title: z.string().min(1).max(120), instructions: z.string().max(2000).optional() })).max(MAX_TASK_STAGES).optional(),
+  stageIndex: z.number().int().nonnegative().optional(),
+  stageStartedAt: z.number().finite().optional(),
+  stageAwaitingReview: z.boolean().optional(),
+  stageReviewId: z.string().max(64).optional(),
+  stageRunId: z.string().max(64).optional(),
+  stageFeedback: z.string().max(STAGE_FEEDBACK_MAX).optional(),
+  stageSplit: z.boolean().optional(),
   budgetUsd: z.number().finite().positive().optional(),
   usage: usageSchema.optional(),
   reporterType: z.enum(["user", "agent", "system"]),
@@ -340,6 +366,21 @@ const secretsFileSchema = z.object({
 
 type PersistedWorkTasks = z.infer<typeof fileSchema>;
 
+/** The owner's steps, trimmed and bounded; an empty title drops the step. */
+export function cleanStages(input: unknown): AgentTaskStage[] {
+  if (!Array.isArray(input)) return [];
+  const stages: AgentTaskStage[] = [];
+  for (const raw of input) {
+    if (!raw || typeof raw !== "object") continue;
+    const title = cleanText((raw as { title?: unknown }).title, 120);
+    if (!title) continue;
+    const instructions = cleanText((raw as { instructions?: unknown }).instructions, 2000);
+    stages.push({ title, ...(instructions ? { instructions } : {}) });
+    if (stages.length >= MAX_TASK_STAGES) break;
+  }
+  return stages;
+}
+
 const cleanText = (value: unknown, max: number): string =>
   typeof value === "string" ? redactSecretsInText(value).trim().slice(0, max) : "";
 
@@ -382,6 +423,8 @@ export class WorkTaskStore {
     this.tokens = this.loadSecrets();
   }
 
+  private readonly parentListeners = new Set<(parentId: string) => void>();
+
   subscribeActivity(listener: (task: AgentTask, activity: TaskActivity) => void): () => void {
     this.activityListeners.add(listener);
     return () => {
@@ -393,6 +436,15 @@ export class WorkTaskStore {
     try {
       const parsed = fileSchema.safeParse(JSON.parse(readFileSync(this.file, "utf8")));
       if (!parsed.success) throw parsed.error;
+      // Subtasks saved by older versions may name their parent by key, in any case: they are tied to the parent's id
+      // in memory (and saved that way on the next change), so every relationship check sees one form.
+      const ids = new Set(parsed.data.tasks.map((t) => t.id));
+      const byKey = new Map(parsed.data.tasks.map((t) => [t.key.toUpperCase(), t.id]));
+      for (const t of parsed.data.tasks) {
+        if (!t.parentTaskId || ids.has(t.parentTaskId)) continue;
+        const resolved = byKey.get(t.parentTaskId.trim().toUpperCase());
+        if (resolved) t.parentTaskId = resolved;
+      }
       return {
         ...parsed.data,
         jiraConfigs: parsed.data.jiraConfigs ?? {},
@@ -601,7 +653,7 @@ export class WorkTaskStore {
         if (filter.status && task.status !== filter.status) return false;
         if (filter.type && task.type !== filter.type) return false;
         if (filter.priority && task.priority !== filter.priority) return false;
-        if (filter.parentTaskId && task.parentTaskId !== filter.parentTaskId) return false;
+        if (filter.parentTaskId && !this.isChildOf(task, filter.parentTaskId)) return false;
         if (filter.needsUserAction && !task.needsUserAction) return false;
         if (filter.overdue) {
           if (task.dueAt === undefined || task.dueAt >= now || task.status === "done" || task.status === "cancelled") {
@@ -618,7 +670,39 @@ export class WorkTaskStore {
   }
 
   subtasks(parentTaskId: string): AgentTask[] {
-    return this.data.tasks.filter((t) => t.parentTaskId === parentTaskId).map((t) => structuredClone(t));
+    return this.data.tasks.filter((t) => this.isChildOf(t, parentTaskId)).map((t) => structuredClone(t));
+  }
+
+  /** Whether a task is a subtask of the given one (named by id or key; parents are stored by id). */
+  private isChildOf(task: AgentTask, parentRef: string): boolean {
+    if (!task.parentTaskId) return false;
+    const idx = this.findIndex(parentRef);
+    return task.parentTaskId === (idx >= 0 ? this.data.tasks[idx]!.id : parentRef);
+  }
+
+  /** A subtask in steps of this task that is not finished (done or cancelled) yet, if any. */
+  openStagedSubtask(parentRef: string): AgentTask | undefined {
+    const open = this.data.tasks.find((t) => this.isChildOf(t, parentRef) && t.stages?.length && t.status !== "done" && t.status !== "cancelled");
+    return open ? structuredClone(open) : undefined;
+  }
+
+  /** Called with a parent that lost a subtask (deleted or moved elsewhere): it may have nothing left to wait for. */
+  subscribeParentRelease(listener: (parentId: string) => void): () => void {
+    this.parentListeners.add(listener);
+    return () => {
+      this.parentListeners.delete(listener);
+    };
+  }
+
+  private releaseParent(parentId: string | undefined): void {
+    if (!parentId) return;
+    for (const listener of this.parentListeners) {
+      try {
+        listener(parentId);
+      } catch (err) {
+        console.warn("[work-tasks] parent listener error:", err);
+      }
+    }
   }
 
   private validParentFor(task: AgentTask, parentRef: string): string {
@@ -641,10 +725,12 @@ export class WorkTaskStore {
   }
 
   hasUnfinishedSubtasks(parentTaskId: string): boolean {
+    // A subtask in steps is finished only when its last step is approved (or it is cancelled): a step waiting for the
+    // owner in review is not the end of it.
     return this.data.tasks.some(
       (t) =>
-        t.parentTaskId === parentTaskId &&
-        t.status !== "in-review" &&
+        this.isChildOf(t, parentTaskId) &&
+        (t.stages?.length ? true : t.status !== "in-review") &&
         t.status !== "done" &&
         t.status !== "cancelled",
     );
@@ -683,11 +769,19 @@ export class WorkTaskStore {
           ? "todo"
           : "backlog";
 
+    // The parent is stored by its id, whichever way it was named (an agent may give its key).
+    let parentId: string | undefined;
     if (input.parentTaskId) {
       const parent = this.get(input.parentTaskId);
       if (!parent || parent.roomId !== roomId) {
         throw new WorkTaskError(400, "parentTaskId must reference a task in the same room.");
       }
+      parentId = parent.id;
+    }
+    const stages = cleanStages(input.stages);
+    // A task in steps starts at the beginning: any later status would skip the owner's gate or have no wait to decide.
+    if (stages.length && initialStatus !== "backlog" && initialStatus !== "todo") {
+      throw new WorkTaskError(400, "A task in steps starts in Backlog or To do; it moves on by its runs and your decisions.");
     }
 
     this.data.seq += 1;
@@ -697,7 +791,7 @@ export class WorkTaskStore {
       id: randomUUID(),
       key,
       roomId,
-      ...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
+      ...(parentId ? { parentTaskId: parentId } : {}),
       type,
       title,
       ...(input.description ? { description: cleanText(input.description, 20_000) } : {}),
@@ -712,6 +806,7 @@ export class WorkTaskStore {
       ...(typeof input.budgetUsd === "number" && Number.isFinite(input.budgetUsd) && input.budgetUsd > 0
         ? { budgetUsd: input.budgetUsd }
         : {}),
+      ...(stages.length ? { stages, stageIndex: 0 } : {}),
       reporterType: actor.actorType,
       ...(actor.actorId ? { reporterId: actor.actorId } : {}),
       ...(input.acceptanceCriteria?.length
@@ -784,6 +879,14 @@ export class WorkTaskStore {
     const task = this.data.tasks[idx]!;
     const now = this.now();
 
+    // A step being worked on keeps its agent: stop it first (move it to Blocked), then give it to another one.
+    if (task.assigneeBotId !== assignee.assigneeBotId) assertNoStepRunning(task);
+    // A run started for the previous assignee no longer speaks for the task, and a step already begun by it is now
+    // shared by two agents, whose earlier files may not all be found.
+    if (task.assigneeBotId !== assignee.assigneeBotId) {
+      task.stageRunId = undefined;
+      if (task.stages?.length && task.stageStartedAt !== undefined) task.stageSplit = true;
+    }
     task.assigneeBotId = assignee.assigneeBotId;
     if (assignee.assigneeName !== undefined) task.assigneeName = cleanText(assignee.assigneeName, 120);
     if (assignee.assigneeRole !== undefined) task.assigneeRole = cleanText(assignee.assigneeRole, 120);
@@ -821,6 +924,8 @@ export class WorkTaskStore {
       needsUserAction?: boolean;
       needsUserReason?: string;
       activityType?: TaskActivityType;
+      /** Set only by approving the last step of a task in steps: the one way such a task becomes Done. */
+      stageApproval?: boolean;
     } = {},
   ): AgentTask {
     const idx = this.findIndex(idOrKey);
@@ -841,6 +946,15 @@ export class WorkTaskStore {
     if (!check.ok) {
       throw new WorkTaskError(403, check.reason);
     }
+    // A task in steps is finished only by approving its last step: not by an agent, a status menu or a Jira sync.
+    if (toStatus === "done" && task.stages?.length && fromStatus !== toStatus && !options.stageApproval) {
+      throw new WorkTaskError(409, `${task.key} is approved step by step in Deliverables: approve its last step, or remove its steps first.`);
+    }
+    // Whoever moves it (owner, agent, Jira): a parent is not done while a subtask in steps still has steps to go.
+    if (toStatus === "done" && fromStatus !== toStatus) {
+      const open = this.openStagedSubtask(task.id);
+      if (open) throw new WorkTaskError(409, `${task.key} has a subtask in steps, ${open.key}, that is not finished yet.`);
+    }
 
     if (fromStatus === toStatus) {
       if (options.message) {
@@ -857,6 +971,19 @@ export class WorkTaskStore {
     task.status = toStatus;
     task.updatedAt = now;
     if (toStatus !== "in-progress") task.awaitingSubtasks = undefined;
+    // Leaving review in any way ends the wait for the owner's decision on the current step, and the request to decide
+    // goes with it (a new status may set a reason of its own below).
+    if (fromStatus === "in-review") {
+      if (task.stageAwaitingReview && options.needsUserAction === undefined) {
+        task.needsUserAction = false;
+        task.needsUserReason = undefined;
+      }
+      task.stageAwaitingReview = undefined;
+      task.stageReviewId = undefined;
+    }
+    // Only a task that runs or has just been handed in has a run that may still speak for it: once the owner stops it
+    // (Blocked, Failed, To do, Rework...), or it is finished or cancelled, what that run reports is ignored.
+    if (toStatus !== "in-progress" && toStatus !== "in-review") task.stageRunId = undefined;
     if (toStatus === "in-progress" && task.startedAt === undefined) {
       task.startedAt = now;
     }
@@ -926,11 +1053,18 @@ export class WorkTaskStore {
         ? patch.parentTaskId
         : this.validParentFor(task, patch.parentTaskId);
 
+    // Steps are checked before anything else changes, so a refused change of steps leaves the whole task as it was.
+    const stagesPlan = patch.stages === undefined ? undefined : this.planStages(task, patch.stages);
+
     if (patch.assigneeBotId !== undefined && patch.assigneeBotId !== task.assigneeBotId) {
       if (actor.actorType === "agent" && !isCoordinator) {
         throw new WorkTaskError(403, "Only User or Coordinator can change assignee.");
       }
       if (patch.assigneeBotId === null) {
+        assertNoStepRunning(task);
+        task.stageRunId = undefined;
+        // As when it is given to another agent: the step begun by the one leaving may have files no longer found.
+        if (task.stages?.length && task.stageStartedAt !== undefined) task.stageSplit = true;
         task.assigneeBotId = undefined;
         task.assigneeName = undefined;
         task.assigneeRole = undefined;
@@ -971,7 +1105,9 @@ export class WorkTaskStore {
         fieldChanges.push(`priority=${patch.priority}`);
       }
     }
+    let formerParent: string | undefined;
     if (nextParentId !== undefined) {
+      if (current.parentTaskId && current.parentTaskId !== (nextParentId ?? undefined)) formerParent = current.parentTaskId;
       current.parentTaskId = nextParentId ?? undefined;
     }
     if (patch.coordinatorBotId !== undefined) current.coordinatorBotId = patch.coordinatorBotId ?? undefined;
@@ -983,6 +1119,21 @@ export class WorkTaskStore {
           ? patch.budgetUsd
           : undefined;
       fieldChanges.push(current.budgetUsd ? `budget=$${current.budgetUsd}` : "budget=none");
+    }
+    if (stagesPlan) {
+      if (stagesPlan.length) {
+        current.stages = stagesPlan;
+        current.stageIndex ??= 0;
+      } else {
+        current.stages = undefined;
+        current.stageIndex = undefined;
+        current.stageStartedAt = undefined;
+        current.stageAwaitingReview = undefined;
+        current.stageReviewId = undefined;
+        current.stageRunId = undefined;
+        current.stageFeedback = undefined;
+        current.stageSplit = undefined;
+      }
     }
     if (patch.acceptanceCriteria !== undefined) {
       current.acceptanceCriteria = patch.acceptanceCriteria.map((c) => cleanText(c, 1000)).filter(Boolean);
@@ -1019,12 +1170,74 @@ export class WorkTaskStore {
       this.broadcastTask(current);
     }
 
-    if (patch.status !== undefined && patch.status !== current.status) {
-      return this.transition(current.id, patch.status, actor, { message: patch.statusNote });
+    // The move to another parent is saved by now: the former parent is told even if the status change below is refused.
+    try {
+      if (patch.status !== undefined && patch.status !== current.status) {
+        return this.transition(current.id, patch.status, actor, { message: patch.statusNote });
+      }
+      this.onTaskMutated?.(structuredClone(current), "updated");
+      return structuredClone(current);
+    } finally {
+      this.releaseParent(formerParent);
     }
+  }
 
-    this.onTaskMutated?.(structuredClone(current), "updated");
-    return structuredClone(current);
+  /** Where a task in steps stands: its current step, when work on it began, whether it waits for the owner. */
+  setStage(
+    idOrKey: string,
+    patch: {
+      stageIndex?: number;
+      stageStartedAt?: number | null;
+      stageAwaitingReview?: boolean;
+      stageReviewId?: string | null;
+      stageRunId?: string | null;
+      stageFeedback?: string | null;
+      stageSplit?: boolean | null;
+    },
+  ): AgentTask | undefined {
+    const idx = this.findIndex(idOrKey);
+    if (idx < 0) return undefined;
+    const task = this.data.tasks[idx]!;
+    if (!task.stages?.length) return structuredClone(task);
+    if (patch.stageIndex !== undefined) {
+      task.stageIndex = Math.min(Math.max(0, Math.floor(patch.stageIndex)), task.stages.length - 1);
+    }
+    if (patch.stageStartedAt !== undefined) task.stageStartedAt = patch.stageStartedAt ?? undefined;
+    // A step that starts afresh has had one agent so far.
+    if (patch.stageStartedAt === null) task.stageSplit = undefined;
+    if (patch.stageAwaitingReview !== undefined) task.stageAwaitingReview = patch.stageAwaitingReview || undefined;
+    if (patch.stageReviewId !== undefined) task.stageReviewId = patch.stageReviewId ?? undefined;
+    if (patch.stageRunId !== undefined) task.stageRunId = patch.stageRunId ?? undefined;
+    if (patch.stageFeedback !== undefined) task.stageFeedback = patch.stageFeedback ? cleanText(patch.stageFeedback, STAGE_FEEDBACK_MAX) : undefined;
+    if (patch.stageSplit !== undefined) task.stageSplit = patch.stageSplit || undefined;
+    task.updatedAt = this.now();
+    this.save();
+    this.broadcastTask(task);
+    return structuredClone(task);
+  }
+
+  /** The steps a task would have after a change of its steps, or why it cannot change now. Changes nothing. */
+  private planStages(current: AgentTask, input: unknown): AgentTaskStage[] {
+    // Steps change only while nothing runs or waits on them: in review counts too (a step waits there, or a run handed
+    // it in and is still finishing, or it is a task without steps that would have no wait to decide in). Never on a
+    // finished task, and the steps already approved stay as they were approved.
+    if (current.status === "in-progress" || current.status === "in-review" || current.stageAwaitingReview || current.stageRunId) {
+      throw new WorkTaskError(409, `Change the steps of ${current.key} while it is not running or in review (move it to Rework or Blocked first).`);
+    }
+    if (current.status === "done") {
+      throw new WorkTaskError(409, `${current.key} is done; reopen it before changing its steps.`);
+    }
+    const nextStages = cleanStages(input);
+    const approvedCount = current.stages?.length ? (current.stageIndex ?? 0) : 0;
+    if (nextStages.length && approvedCount >= nextStages.length) {
+      throw new WorkTaskError(400, `${current.key} is already on step ${approvedCount + 1}; keep at least that many steps.`);
+    }
+    const approvedChanged = nextStages.length > 0 && current.stages?.slice(0, approvedCount).some((stage, i) =>
+      stage.title !== nextStages[i]!.title || (stage.instructions ?? "") !== (nextStages[i]!.instructions ?? ""));
+    if (approvedChanged) {
+      throw new WorkTaskError(400, `The first ${approvedCount} step(s) of ${current.key} are already approved and cannot change.`);
+    }
+    return nextStages;
   }
 
   bindRuntime(
@@ -1301,6 +1514,7 @@ export class WorkTaskStore {
       this.broadcastTask(task);
       this.broadcastActivity(activity);
     }
+    this.releaseParent(removed!.parentTaskId);
     return true;
   }
 

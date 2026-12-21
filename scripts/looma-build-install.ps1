@@ -92,7 +92,7 @@ Run "pnpm install" { pnpm install --frozen-lockfile }
 Step 5 "Kiem tra code (typecheck + test cac phan da sua)"
 Run "pnpm typecheck" { pnpm typecheck }
 Run "pnpm lint" { pnpm lint }
-Run "vitest" { pnpm exec vitest run work-tasks server/deliverables RoomTasksWorkspace GroupView SidebarProfileMenu AboutDialog AppNotices server/update-check server/data-format announcements }
+Run "vitest" { pnpm exec vitest run work-tasks server/work-task-stages server/deliverables RoomTasksWorkspace GroupView SidebarProfileMenu AboutDialog AppNotices server/update-check server/data-format announcements }
 
 Step 6 "Build bo cai Windows (mat vai phut)"
 # The exact source this installer is built from, so publishing can prove the release commit is that same source.

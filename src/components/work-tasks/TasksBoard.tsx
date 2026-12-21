@@ -12,6 +12,7 @@ import {
   Search,
   Send,
   Settings2,
+  Layers,
 } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
@@ -32,6 +33,7 @@ import {
   type RoomJiraPublicConfig,
   type TelegramBridgePublicConfig,
 } from "../../../shared/work-tasks";
+import { stageBadge } from "./StagePanel";
 import { BotAvatar } from "../Avatar";
 
 export interface BoardFilters {
@@ -431,6 +433,17 @@ export function TasksBoard({
                       <div className="mt-1.5 line-clamp-2 text-[13px] font-medium leading-snug text-ink">
                         {task.title}
                       </div>
+
+                      {/* Where a task in steps stands */}
+                      {(() => {
+                        const badge = stageBadge(task);
+                        return badge ? (
+                          <div className={`mt-1.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${badge.waiting ? "bg-warning/15 text-warning" : "bg-accent/10 text-accent-text"}`}>
+                            <Layers size={11} className="shrink-0" />
+                            <span>{badge.text}</span>
+                          </div>
+                        ) : null;
+                      })()}
 
                       {/* Needs user warning */}
                       {task.needsUserAction && (

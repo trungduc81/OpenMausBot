@@ -12,6 +12,7 @@ import {
   Film,
   History,
   Image as ImageIcon,
+  Layers,
   Music,
   Pencil,
   Play,
@@ -23,13 +24,16 @@ import {
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import { ApiError } from "@/state/api";
+import { StageGateActions } from "./StagePanel";
 import { randomUuid } from "@/lib/random-uuid";
 import type { Bot, Group } from "@/state/store";
 import type {
   DeliverableDecision,
   DeliverableItem,
   DeliverableKind,
+  DeliverableStageRef,
   DeliverableStatus,
+  StageGateView,
 } from "../../../shared/work-tasks";
 import { BotAvatar } from "../Avatar";
 import { ChatMarkdown } from "../ChatMarkdown";
@@ -39,6 +43,7 @@ import {
   postBotThreadMessage,
   postRoomMessage,
   reviewDeliverable,
+  type StageOutcome,
 } from "./work-tasks-api";
 
 const REFRESH_MS = 20_000;
@@ -131,6 +136,23 @@ export function deliverableFeedback(
 /** What tells two versions of a file apart, in a preview's address and in a decision: its time and its size. */
 const versionOf = (item: DeliverableItem): string => `${item.modifiedAt}-${item.bytes}`;
 
+/** What a decision on a file of a waiting step did, in the owner's words. */
+function stageOutcomeText(stage: DeliverableStageRef, moved: StageOutcome | undefined): string {
+  const step = stage.index + 1;
+  if (!moved) return t("workTasks.stage.decisionSaved");
+  if (moved.outcome === "waiting" && moved.manual && moved.error) return t("workTasks.stage.cannotMove", { step, reason: moved.error });
+  if (moved.outcome === "waiting" && moved.manual) return t("workTasks.stage.decideWhole", { step });
+  if (moved.outcome === "waiting") return t("workTasks.stage.stillWaiting", { count: moved.waiting ?? 0, step });
+  if (moved.outcome === "done") return t("workTasks.stage.finished");
+  if (moved.dispatched === false) {
+    return moved.outcome === "advanced"
+      ? t("workTasks.stage.approvedNotStarted", { step: step + 1, reason: moved.error ?? "" })
+      : t("workTasks.stage.sentBackNotStarted", { step, reason: moved.error ?? "" });
+  }
+  if (moved.outcome === "advanced") return t("workTasks.stage.approvedStarted", { step: step + 1 });
+  return t("workTasks.stage.sentBack", { step });
+}
+
 function notifyLabel(item: DeliverableItem): string {
   if (item.source === "task-folder" && item.botName && item.threadId) return t("workTasks.deliv.notifyTask", { bot: item.botName, key: item.taskKey ?? "" });
   if (item.botName) return t("workTasks.deliv.notify", { bot: item.botName });
@@ -174,6 +196,11 @@ function DeliverableCard({ roomId, item, onOpen }: { roomId: string; item: Deliv
       </div>
       <div className="flex min-w-0 flex-col gap-0.5 p-2.5">
         <span className="truncate text-[13px] font-medium text-ink" title={item.name}>{item.name}</span>
+        {item.stage && (
+          <span className="inline-flex w-fit items-center gap-1 rounded bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-text">
+            <Layers size={10} /> {t("workTasks.stage.cardChip", { key: item.stage.taskKey, step: item.stage.index + 1 })}
+          </span>
+        )}
         <span className="truncate text-[11px] text-ink-tertiary" title={item.location}>{sourceLabel(item)} · {formatBytes(item.bytes)}</span>
         <span className="text-[11px] text-ink-tertiary">{formatTime(item.modifiedAt)}</span>
       </div>
@@ -252,7 +279,7 @@ function sentLabel(item: DeliverableItem, target: FeedbackTarget): string {
   return item.botName ? t("workTasks.deliv.sentToAgent", { bot: item.botName }) : t("workTasks.deliv.sentToRoom");
 }
 
-function ReviewDialog({ group, members, items, index, newer, onIndex, onClose, onDecided, onStale, onShowNewer }: {
+function ReviewDialog({ group, members, items, index, newer, onIndex, onClose, onDecided, onStale, onShowNewer, onStageMoved }: {
   group: Group;
   members: Bot[];
   items: DeliverableItem[];
@@ -266,6 +293,8 @@ function ReviewDialog({ group, members, items, index, newer, onIndex, onClose, o
   /** The file changed after it was opened: the list should be loaded again. */
   onStale: () => void;
   onShowNewer: () => void;
+  /** A decision moved a waiting step on (next step, done, or sent back): the list should be loaded again. */
+  onStageMoved: () => void;
 }) {
   const item = items[index]!;
   const [comment, setComment] = useState("");
@@ -280,12 +309,14 @@ function ReviewDialog({ group, members, items, index, newer, onIndex, onClose, o
   const shownId = useRef(item.id);
   shownId.current = item.id;
 
+  // Another file, or the same file in another wait of its step: a draft written for one is never sent for the other.
+  // A new version of the file within the same wait keeps the draft.
   useEffect(() => {
     setComment("");
     setError(null);
     setSent(null);
     setUnsent(null);
-  }, [item.id]);
+  }, [item.id, item.stage?.reviewId]);
   // Looking at a new version of the same file keeps the draft comment, and clears what was said about the old one.
   const shownVersion = versionOf(item);
   useEffect(() => {
@@ -319,13 +350,17 @@ function ReviewDialog({ group, members, items, index, newer, onIndex, onClose, o
     setUnsent(null);
     try {
       let updated: DeliverableItem;
+      let stageMoved: StageOutcome | undefined;
       try {
-        ({ item: updated } = await reviewDeliverable(group.id, item.id, decision, { modifiedAt: item.modifiedAt, bytes: item.bytes }, text || undefined));
+        ({ item: updated, stage: stageMoved } = await reviewDeliverable(group.id, item.id, decision, { modifiedAt: item.modifiedAt, bytes: item.bytes }, text || undefined, item.stage?.reviewId));
       } catch (err) {
         if (!stillShown()) return;
         // Only the server saying this very file moved on means "look again"; any other refusal is shown as it is.
         if (err instanceof ApiError && err.status === 409 && err.body?.code === "changed") {
           setError(t("workTasks.deliv.changedSinceOpened"));
+          onStale();
+        } else if (err instanceof ApiError && err.status === 409 && err.body?.code === "stage-moved") {
+          setError(t("workTasks.stage.moved"));
           onStale();
         } else {
           setError(err instanceof Error ? err.message : String(err));
@@ -333,6 +368,18 @@ function ReviewDialog({ group, members, items, index, newer, onIndex, onClose, o
         return;
       }
       onDecided(updated);
+      // A file of a waiting step (as the page or the server knows it): the decision is gathered with the step's
+      // others, the step moves on by itself, and nothing is ever sent to the agent from here.
+      const stageRef = updated.stage ?? item.stage;
+      if (stageRef || stageMoved) {
+        if (stillShown()) {
+          setSent(stageRef ? stageOutcomeText(stageRef, stageMoved) : t("workTasks.stage.decisionSaved"));
+          setComment("");
+        }
+        // The step's counts change with every decision, and the list changes when the step moves on.
+        onStageMoved();
+        return;
+      }
       const line = notify ? deliverableFeedback(updated, decision, text, group) : null;
       const feedback: OutgoingFeedback | null = line ? { ...line, sendId: randomUuid() } : null;
       if (feedback) {
@@ -441,7 +488,10 @@ function ReviewDialog({ group, members, items, index, newer, onIndex, onClose, o
                         <span className="text-[10px] text-ink-tertiary">{formatTime(review.decidedAt)}</span>
                       </div>
                       {review.comment && <p className="mt-1 whitespace-pre-wrap text-ink">{review.comment}</p>}
-                      <p className="mt-1 text-[10px] text-ink-tertiary">{review.decidedBy}</p>
+                      <p className="mt-1 text-[10px] text-ink-tertiary">
+                        {review.decidedBy}
+                        {item.stage && review.stageReviewId !== item.stage.reviewId && <> · {t("workTasks.stage.earlierRound")}</>}
+                      </p>
                     </li>
                   ))}
                 </ol>
@@ -459,13 +509,23 @@ function ReviewDialog({ group, members, items, index, newer, onIndex, onClose, o
               placeholder={t("workTasks.deliv.commentPlaceholder")}
               className="w-full resize-none rounded-lg border border-hairline bg-inset px-3 py-2 text-[13px] text-ink placeholder:text-ink-tertiary"
             />
-            <label className="flex items-center gap-2 text-[12px] text-ink-secondary">
-              <input type="checkbox" checked={notify} onChange={(event) => setNotify(event.target.checked)} />
-              <span>{notifyLabel(item)}</span>
-            </label>
+            {item.stage ? (
+              <p className="flex items-start gap-1.5 rounded-lg border border-accent/30 bg-accent/10 px-3 py-2 text-[12px] text-ink">
+                <Layers size={13} className="mt-0.5 shrink-0 text-accent-text" />
+                <span>{t("workTasks.stage.fileNote", { key: item.stage.taskKey, step: item.stage.index + 1, count: item.stage.count, title: item.stage.title })}</span>
+              </p>
+            ) : (
+              <label className="flex items-center gap-2 text-[12px] text-ink-secondary">
+                <input type="checkbox" checked={notify} onChange={(event) => setNotify(event.target.checked)} />
+                <span>{notifyLabel(item)}</span>
+              </label>
+            )}
             {newer && (
               <div className="space-y-1.5 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-[12px] text-warning">
-                <p className="flex items-start gap-1.5"><AlertTriangle size={13} className="mt-0.5 shrink-0" /> {t("workTasks.deliv.newerVersion")}</p>
+                <p className="flex items-start gap-1.5">
+                  <AlertTriangle size={13} className="mt-0.5 shrink-0" />{" "}
+                  {versionOf(newer) === versionOf(item) ? t("workTasks.stage.contextChanged") : t("workTasks.deliv.newerVersion")}
+                </p>
                 <button type="button" disabled={busy !== null} onClick={onShowNewer} className="rounded-md bg-warning px-2 py-1 font-medium text-white hover:opacity-90 disabled:opacity-50">
                   {t("workTasks.deliv.showNewer")}
                 </button>
@@ -500,6 +560,10 @@ export function DeliverablesView({ group, members }: { group: Group; members: Bo
   const [items, setItems] = useState<DeliverableItem[]>([]);
   const [reviewsReadable, setReviewsReadable] = useState(true);
   const [truncated, setTruncated] = useState(false);
+  const [gates, setGates] = useState<StageGateView[]>([]);
+  /** Only the files of one waiting step (a task id), from the steps panel. */
+  const [stageTask, setStageTask] = useState("");
+  const [gateNotice, setGateNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<DeliverableStatus | "">("");
@@ -519,6 +583,10 @@ export function DeliverablesView({ group, members }: { group: Group; members: Bo
       setItems(res.items);
       setReviewsReadable(res.reviewsReadable !== false);
       setTruncated(res.truncated === true);
+      setGates(res.gates ?? []);
+      // The filter is for one wait: once that wait is over, or its step has no files left, the filter goes, so the list
+      // never stays empty with no way back.
+      setStageTask((current) => (current && !(res.gates ?? []).some((gate) => gate.reviewId === current && gate.files > 0) ? "" : current));
       setError(null);
     } catch (err) {
       if (seq !== loadSeq.current) return;
@@ -553,7 +621,9 @@ export function DeliverablesView({ group, members }: { group: Group; members: Bo
       const next = current.items.map((one) => {
         const latest = fresh.get(one.id);
         if (!latest) return one;
-        if (latest.modifiedAt !== one.modifiedAt || latest.bytes !== one.bytes) {
+        // A new version, or the same file now reviewed in another wait of its step (or in none): the person looks again
+        // before deciding, and a draft comment written for the old one is not sent for the new one by accident.
+        if (latest.modifiedAt !== one.modifiedAt || latest.bytes !== one.bytes || latest.stage?.reviewId !== one.stage?.reviewId) {
           newer[one.id] = latest;
           return one;
         }
@@ -576,9 +646,10 @@ export function DeliverablesView({ group, members }: { group: Group; members: Bo
       (!status || item.status === status) &&
       (!kind || item.kind === kind) &&
       (!botId || (botId === "room" ? !item.botId : item.botId === botId)) &&
+      (!stageTask || item.stage?.reviewId === stageTask) &&
       (!q || item.name.toLowerCase().includes(q) || item.location.toLowerCase().includes(q)),
     );
-  }, [items, status, kind, botId, query]);
+  }, [items, status, kind, botId, query, stageTask]);
 
   const sections = useMemo(() => {
     const order = [...members.map((member) => member.id), ""];
@@ -642,6 +713,51 @@ export function DeliverablesView({ group, members }: { group: Group; members: Bo
       </div>
 
       <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-4">
+        {gateNotice && <div className="rounded-lg border border-success/30 bg-success/10 px-3 py-2 text-[12px] text-success">{gateNotice}</div>}
+        {gates.length > 0 && (
+          <section className="space-y-2 rounded-xl border border-warning/30 bg-warning/5 p-3">
+            <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-ink"><Layers size={14} className="text-warning" /> {t("workTasks.stage.gatesTitle", { count: gates.length })}</h3>
+            {gates.map((gate) => (
+              <div key={gate.taskId} className="space-y-2 rounded-lg border border-hairline bg-card p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="truncate text-[13px] font-medium text-ink">{gate.taskKey} · {gate.taskTitle}</div>
+                    <div className="text-[12px] text-ink-secondary">{t("workTasks.stage.gateLine", { step: gate.index + 1, count: gate.count, title: gate.title })}</div>
+                    <div className="text-[11px] text-ink-tertiary">
+                      {gate.files === 0
+                        ? t("workTasks.stage.gateNoFiles")
+                        : t("workTasks.stage.gateProgress", { files: gate.files, approved: gate.approved, waiting: gate.waiting, sentBack: gate.sentBack })}
+                    </div>
+                    {!gate.complete && (
+                      <div className="text-[11px] text-warning">
+                        {t(gate.incomplete ? `workTasks.stage.incomplete.${gate.incomplete}` : "workTasks.stage.gateIncomplete")}
+                      </div>
+                    )}
+                  </div>
+                  {(gate.files > 0 || stageTask === gate.reviewId) && (
+                    <button type="button" onClick={() => setStageTask((current) => (current === gate.reviewId ? "" : gate.reviewId))} className={`rounded-lg border px-2 py-1 text-[12px] ${stageTask === gate.reviewId ? "border-accent bg-accent/15 text-accent-text" : "border-hairline text-ink-secondary hover:bg-ink/[0.06]"}`}>
+                      {stageTask === gate.reviewId ? t("workTasks.stage.showAll") : t("workTasks.stage.showStepFiles")}
+                    </button>
+                  )}
+                </div>
+                <StageGateActions
+                  // One wait, one draft: a comment written for this wait is never sent in a later one.
+                  key={gate.reviewId}
+                  taskId={gate.taskId}
+                  reviewId={gate.reviewId}
+                  index={gate.index}
+                  count={gate.count}
+                  onDecided={(message) => {
+                    setGateNotice(message);
+                    setStageTask("");
+                    void load();
+                  }}
+                  onStale={() => void load()}
+                />
+              </div>
+            ))}
+          </section>
+        )}
         {truncated && (
           <div className="flex items-start gap-2 rounded-lg border border-hairline bg-inset px-3 py-2 text-[12px] text-ink-secondary">
             <AlertTriangle size={14} className="mt-0.5 shrink-0" /> <span>{t("workTasks.deliv.truncated")}</span>
@@ -694,6 +810,7 @@ export function DeliverablesView({ group, members }: { group: Group; members: Bo
             setDialog((current) => current && { ...current, items: current.items.map((one) => (one.id === updated.id ? updated : one)) });
           }}
           onStale={() => void load()}
+          onStageMoved={() => void load()}
           onShowNewer={() => setDialog((current) => {
             if (!current) return current;
             const id = current.items[current.index]?.id;
